@@ -145,3 +145,11 @@ func TestProxyDeliversToPipe(t *testing.T) {
 		t.Fatal("Connected() should be true")
 	}
 }
+
+func TestKeyForwardedMarker(t *testing.T) {
+	// 必须与 internal/kvm 的 extraInfoForwarded 一致，否则被控端键盘钩子
+	// 无法把助手注入的 Ctrl+V 识别为转发的用户输入，跨机文件粘贴会失效。
+	if extraInfoForwarded != 0x4B564D01 {
+		t.Fatalf("extraInfoForwarded = %#x, want 0x4B564D01 (must match internal/kvm)", extraInfoForwarded)
+	}
+}

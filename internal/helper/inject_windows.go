@@ -55,6 +55,12 @@ const (
 	// SecurePipeName is the named pipe to the worker process that lives on the
 	// Winlogon secure desktop (used while the UAC prompt / lock screen is active).
 	SecurePipeName = `\\.\pipe\windowmouseflow-helper-secure`
+
+	// extraInfoForwarded 必须与 internal/kvm 的 extraInfoForwarded 保持一致：
+	// 被控端 GUI 的低级键盘钩子依靠该 dwExtraInfo 标记把助手注入的按键识别为
+	// 「主控端转发的用户输入」；若丢失该标记，转发来的 Ctrl+V 不会被粘贴拦截，
+	// 导致跨机复制的文件无法粘贴（普通文字粘贴不受影响，所以容易漏掉）。
+	extraInfoForwarded = 0x4B564D01
 )
 
 type mouseInput struct {
@@ -106,7 +112,12 @@ func keyInputOf(vk, scan uint16, ext, up bool) uint32 {
 		flags |= keyeventfKeyUp
 	}
 	in := winInput{typ: inputKeyboard}
-	*(*keybdInput)(unsafe.Pointer(&in.data[0])) = keybdInput{wVk: vk, wScan: scan, dwFlags: flags}
+	*(*keybdInput)(unsafe.Pointer(&in.data[0])) = keybdInput{
+		wVk:         vk,
+		wScan:       scan,
+		dwFlags:     flags,
+		dwExtraInfo: extraInfoForwarded,
+	}
 	return sendWinInput(&in)
 }
 
