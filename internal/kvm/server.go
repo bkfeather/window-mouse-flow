@@ -204,16 +204,17 @@ type outEvent struct {
 }
 
 type serverSession struct {
-	srv    *Server
-	conn   *Conn
-	peer   Handshake
-	outCh  chan outEvent
-	clip   *ClipboardWatcher
-	hub    *fileHub
-	recv   *fileReceiver
-	paste  *pasteManager
-	hooks  *InputHooks
-	remote atomic.Bool
+	srv       *Server
+	conn      *Conn
+	peer      Handshake
+	outCh     chan outEvent
+	clip      *ClipboardWatcher
+	clipState clipSyncState
+	hub       *fileHub
+	recv      *fileReceiver
+	paste     *pasteManager
+	hooks     *InputHooks
+	remote    atomic.Bool
 
 	done       chan struct{}
 	closeOnce  sync.Once
@@ -348,19 +349,27 @@ func (s *serverSession) readLoop() error {
 			_ = s.conn.WriteFrame(MsgPong, nil)
 		case MsgPong:
 		case MsgClipboardText:
-			text := string(payload)
+			text, copiedAt := decodeClipboardText(payload)
+			if copiedAt.IsZero() {
+				copiedAt = time.Now()
+			}
 			s.paste.ClearPending(true)
 			s.hub.ClearOffers()
 			if err := s.clip.SetText(text); err != nil {
 				s.cb().log("warn", "写入剪贴板失败: %v", err)
 			}
-			s.cb().clipboard(clipboardSummary("recv", clipboardContent{Text: text}))
+			fp := clipboardFingerprint(clipboardContent{Text: text})
+			s.clipState.setOwn(fp, copiedAt)
+			s.clipState.setPeer(fp, copiedAt)
+			s.cb().clipboard(clipboardSummaryAt("recv", clipboardContent{Text: text}, copiedAt))
 		case MsgClipboardClear:
 			s.paste.ClearPending(true)
 			s.hub.ClearOffers()
 			if err := s.clip.Clear(); err != nil {
 				s.cb().log("warn", "清空剪贴板失败: %v", err)
 			}
+			s.clipState.setOwn("", time.Now())
+			s.clipState.setPeer("", time.Now())
 		case MsgFilesOffer:
 			var offer FilesOffer
 			if err := json.Unmarshal(payload, &offer); err != nil {
@@ -368,6 +377,12 @@ func (s *serverSession) readLoop() error {
 				continue
 			}
 			s.paste.OnOffer(offer)
+			at := timeFromMillis(offer.CopiedAt)
+			if at.IsZero() {
+				at = time.Now()
+			}
+			s.clipState.setOwn("", at)
+			s.clipState.setPeer(filesOfferFingerprint(offer), at)
 		case MsgFileStart, MsgFileData, MsgFileEnd, MsgFilesDone, MsgFilesAbort:
 			s.recv.Handle(typ, payload)
 		case MsgFilePull:
@@ -384,7 +399,10 @@ func (s *serverSession) readLoop() error {
 }
 
 // onLocalClipboard runs on the clipboard watcher goroutine whenever the local
-// clipboard changed by another application.
+// clipboard changed by another application. Clipboard sync is switch-based, so
+// a local change stays on this machine; it only invalidates a pending remote
+// offer and, when the content actually changed, previously announced local
+// file batches. Copying identical content again keeps the existing batch valid.
 func (s *serverSession) onLocalClipboard(c clipboardContent) {
 	select {
 	case <-s.done:
@@ -394,30 +412,14 @@ func (s *serverSession) onLocalClipboard(c clipboardContent) {
 	if s.paste == nil || s.hub == nil {
 		return
 	}
-	// The local clipboard changed: any pending remote offer or older announced
-	// batch no longer matches what is on the clipboard.
+	at := time.Now()
+	if s.clip != nil {
+		at = s.clip.LastChange()
+	}
 	s.paste.ClearPending(true)
-	s.hub.ClearOffers()
-
-	if len(c.Files) > 0 {
-		s.cb().clipboard(clipboardSummary("send", c))
-		s.hub.Announce(c.Files)
-		return
+	if s.clipState.observeOwn(clipboardFingerprint(c), at) {
+		s.hub.ClearOffers()
 	}
-	if c.Text != "" {
-		if len(c.Text) > maxClipboardText {
-			s.cb().log("warn", "剪贴板文本过大 (%d 字节)，已跳过同步", len(c.Text))
-			return
-		}
-		if err := s.conn.WriteFrame(MsgClipboardText, []byte(c.Text)); err != nil {
-			s.cb().log("warn", "发送剪贴板文本失败: %v", err)
-			return
-		}
-		s.cb().clipboard(clipboardSummary("send", c))
-		return
-	}
-	// Empty clipboard or a format we do not sync (images, ...): tell the peer.
-	_ = s.conn.WriteFrame(MsgClipboardClear, nil)
 }
 
 // ---- input handling (runs on the low-level hook thread) ----
@@ -595,6 +597,9 @@ func (st *inputState) enterRemote(fromY int32) {
 	}
 	st.sendAbs()
 
+	// Hand the clipboard of the screen being left (server) to the screen being
+	// entered (client).
+	go s.handoffClipboardToClient()
 	go s.srv.cb.logf("info", fmt.Sprintf("鼠标已切换到被控端，按 %s 可立即切回本机", HotkeyLabel))
 	go s.srv.setRemote(s, true)
 }
@@ -666,6 +671,8 @@ func (st *inputState) leaveRemote() {
 	st.lastX, st.lastY = lx, ly
 	setCursorPosFn(lx, ly)
 
+	// Hand the clipboard of the screen being left (client) back to the server.
+	go s.requestClientClipboard()
 	go s.srv.cb.logf("info", "鼠标已切回本机")
 	go s.srv.setRemote(s, false)
 }

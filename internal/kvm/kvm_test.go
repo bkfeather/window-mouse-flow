@@ -207,7 +207,7 @@ func TestFileHubAnnounceAndPull(t *testing.T) {
 	}()
 
 	// --- announce: metadata only ---
-	go hub.Announce([]string{single, dir})
+	go hub.Announce([]string{single, dir}, time.Now())
 	typ, payload, err := recvConn.ReadFrame()
 	if err != nil || typ != MsgFilesOffer {
 		t.Fatalf("expected offer frame, got typ=%d err=%v", typ, err)

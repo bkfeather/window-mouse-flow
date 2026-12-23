@@ -15,7 +15,8 @@ import (
 
 const (
 	// ProtocolVersion is bumped whenever the frame format changes.
-	ProtocolVersion = 1
+	// v2: clipboard is synced at screen switches only; added MsgClipboardRequest.
+	ProtocolVersion = 2
 	// DefaultPort is the TCP port used unless the user picks another one.
 	DefaultPort = 24800
 	// MaxFrameSize guards against malformed / hostile frames.
@@ -48,6 +49,10 @@ const (
 	MsgFilePull       // JSON FilePull: ask the sender to stream an announced batch
 	MsgFilesAbort     // JSON FilesAbort: the announced batch cannot be served
 	MsgClipboardClear // empty payload: peer clipboard now holds unsupported/empty content
+	// MsgClipboardRequest (empty payload, server -> client): the cursor is
+	// leaving the client screen, reply with the client's current clipboard
+	// (MsgClipboardText / MsgFilesOffer) so it is copied to the server.
+	MsgClipboardRequest
 )
 
 // Handshake is exchanged once after connecting.
@@ -70,6 +75,18 @@ type FilesOffer struct {
 	ID         uint32     `json:"id"`
 	Files      []FileMeta `json:"files"`
 	TotalBytes int64      `json:"totalBytes"`
+	// CopiedAt is when the files were copied on the source machine (Unix
+	// milliseconds, optional). Used for dedupe/display, not for ordering across
+	// machines whose clocks may differ.
+	CopiedAt int64 `json:"copiedAt,omitempty"`
+}
+
+// ClipboardText is the payload of MsgClipboardText.
+type ClipboardText struct {
+	Text string `json:"text"`
+	// CopiedAt is when the text was copied on the source machine (Unix
+	// milliseconds, optional).
+	CopiedAt int64 `json:"copiedAt,omitempty"`
 }
 
 // FileStart announces the start of one file inside a batch.

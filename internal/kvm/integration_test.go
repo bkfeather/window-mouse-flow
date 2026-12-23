@@ -196,27 +196,52 @@ func TestServerSessionClipboardAndFiles(t *testing.T) {
 
 	// --- client -> server clipboard text ---
 	text := "来自被控端的剪贴板 WindowMouseFlow ✓"
-	if err := conn.WriteFrame(MsgClipboardText, []byte(text)); err != nil {
-		t.Fatalf("send clipboard text: %v", err)
-	}
+	mustWriteJSON(t, conn, MsgClipboardText, ClipboardText{Text: text, CopiedAt: time.Now().UnixMilli()})
 	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("recv", "text") }, "recv clipboard event")
 	waitFor(t, 3*time.Second, func() bool { return rawClipboardSnapshot(t).Text == text }, "text applied to server clipboard")
 
-	// --- server local copy -> client ---
+	// --- server local copy stays local until a screen switch ---
 	want := "服务端本机复制的内容"
 	rawSetText(t, want)
+	_ = nc.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if typ, payload, err := conn.ReadFrame(); err == nil {
+		t.Fatalf("local copy must not be sent before a screen switch, got typ=%d payload=%q", typ, payload)
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+
+	srv.mu.Lock()
+	sess := srv.sess
+	srv.mu.Unlock()
+	if sess == nil || sess.paste == nil {
+		t.Fatal("server session has no paste manager")
+	}
+
+	// Entering the client screen hands the server clipboard to the client.
+	sess.handoffClipboardToClient()
 	_ = nc.SetReadDeadline(time.Now().Add(3 * time.Second))
 	typ, payload, err = conn.ReadFrame()
 	if err != nil {
-		t.Fatalf("server did not forward local clipboard: %v\nlogs:\n%s", err, rec.logText())
+		t.Fatalf("server did not hand clipboard to client on switch: %v\nlogs:\n%s", err, rec.logText())
 	}
-	if typ != MsgClipboardText || string(payload) != want {
+	gotText, gotCopiedAt := decodeClipboardText(payload)
+	if typ != MsgClipboardText || gotText != want {
 		t.Fatalf("expected clipboard text frame %q, got typ=%d payload=%q", want, typ, payload)
+	}
+	if gotCopiedAt.IsZero() {
+		t.Fatal("clipboard handoff text must carry the source copy time")
 	}
 	_ = nc.SetReadDeadline(time.Time{})
 	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("send", "text") }, "send clipboard event")
 
-	// --- server local file copy: only metadata is announced ---
+	// Switching again without a new copy must not re-send the same content.
+	sess.handoffClipboardToClient()
+	_ = nc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if typ, payload, err := conn.ReadFrame(); err == nil {
+		t.Fatalf("identical clipboard handoff must be skipped, got typ=%d payload=%q", typ, payload)
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+
+	// --- server local file copy: only metadata is announced, and only on switch ---
 	src := t.TempDir()
 	f1 := filepath.Join(src, "a.txt")
 	data1 := bytes.Repeat([]byte("A"), 5000)
@@ -230,10 +255,17 @@ func TestServerSessionClipboardAndFiles(t *testing.T) {
 	}
 	rawSetFiles(t, []string{f1, f2})
 
+	_ = nc.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if typ, payload, err := conn.ReadFrame(); err == nil {
+		t.Fatalf("file copy must not be announced before a screen switch, got typ=%d payload=%q", typ, payload)
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+
+	sess.handoffClipboardToClient()
 	_ = nc.SetReadDeadline(time.Now().Add(3 * time.Second))
 	typ, payload, err = conn.ReadFrame()
 	if err != nil || typ != MsgFilesOffer {
-		t.Fatalf("expected files offer after file copy, got typ=%d err=%v", typ, err)
+		t.Fatalf("expected files offer after switch, got typ=%d err=%v", typ, err)
 	}
 	var offer FilesOffer
 	if err := json.Unmarshal(payload, &offer); err != nil {
@@ -278,12 +310,6 @@ func TestServerSessionClipboardAndFiles(t *testing.T) {
 	explorerFolderFn = func(hwnd uintptr) (string, bool) { return destDir, true }
 	t.Cleanup(func() { explorerFolderFn = origExplorer })
 
-	srv.mu.Lock()
-	sess := srv.sess
-	srv.mu.Unlock()
-	if sess == nil || sess.paste == nil {
-		t.Fatal("server session has no paste manager")
-	}
 	pasteDone := make(chan struct{})
 	go func() {
 		sess.paste.handlePaste(0x1234)
@@ -323,6 +349,15 @@ func TestServerSessionClipboardAndFiles(t *testing.T) {
 	if snap := rawClipboardSnapshot(t); len(snap.Files) != 0 || snap.Text != "" {
 		t.Fatalf("clipboard should still be cleared while pending: %+v", snap)
 	}
+
+	// --- leaving the client screen asks the client for its clipboard ---
+	sess.requestClientClipboard()
+	_ = nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	typ, payload, err = conn.ReadFrame()
+	if err != nil || typ != MsgClipboardRequest || len(payload) != 0 {
+		t.Fatalf("expected clipboard request when returning to the server, got typ=%d payload=%q err=%v", typ, payload, err)
+	}
+	_ = nc.SetReadDeadline(time.Time{})
 
 	// --- disconnect -> back to listening ---
 	_ = conn.Close()
@@ -449,9 +484,7 @@ func TestClientSessionInputClipboardAndFiles(t *testing.T) {
 
 	// --- server -> client clipboard text ---
 	text := "服务端发来的剪贴板文本"
-	if err := sc.WriteFrame(MsgClipboardText, []byte(text)); err != nil {
-		t.Fatal(err)
-	}
+	mustWriteJSON(t, sc, MsgClipboardText, ClipboardText{Text: text, CopiedAt: time.Now().UnixMilli()})
 	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("recv", "text") }, "recv clipboard event")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && rawClipboardSnapshot(t).Text != text {
@@ -572,17 +605,74 @@ func TestClientSessionInputClipboardAndFiles(t *testing.T) {
 		t.Fatalf("fallback clipboard files = %v, want [%s]", files, filepath.Join(batch, "x.txt"))
 	}
 
-	// --- client local file copy: announce metadata, stream on pull ---
+	// --- pending remote offer: a clipboard request must not answer it ---
+	mustWriteJSON(t, sc, MsgFilesOffer, FilesOffer{ID: 6, Files: []FileMeta{{RelPath: "remote.txt", Size: 1}}, TotalBytes: 1})
+	waitFor(t, 2*time.Second, func() bool { return rec.transferCount("recv", "pending") >= 3 }, "third pending event")
+	if err := sc.WriteFrame(MsgClipboardRequest, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = sc.nc.SetReadDeadline(time.Now().Add(350 * time.Millisecond))
+	if typ, payload, err := sc.ReadFrame(); err == nil {
+		t.Fatalf("pending remote offer must not answer clipboard request, got typ=%d payload=%q", typ, payload)
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+
+	// --- client local text copy stays local until the server returns ---
+	localText := "被控端本机复制的文字"
+	rawSetText(t, localText)
+	_ = sc.nc.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if typ, payload, err := sc.ReadFrame(); err == nil {
+		t.Fatalf("local copy must not be sent before a screen switch, got typ=%d payload=%q", typ, payload)
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+	if err := sc.WriteFrame(MsgClipboardRequest, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = sc.nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	typ, payload, err = sc.ReadFrame()
+	if err != nil || typ != MsgClipboardText {
+		t.Fatalf("expected client clipboard text after request, got typ=%d err=%v", typ, err)
+	}
+	gotText, gotCopiedAt := decodeClipboardText(payload)
+	if gotText != localText {
+		t.Fatalf("handoff text = %q, want %q", gotText, localText)
+	}
+	if gotCopiedAt.IsZero() {
+		t.Fatal("client handoff text must carry the source copy time")
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("send", "text") }, "send clipboard text event")
+
+	// A second request with unchanged clipboard content is skipped.
+	if err := sc.WriteFrame(MsgClipboardRequest, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = sc.nc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if typ, payload, err := sc.ReadFrame(); err == nil {
+		t.Fatalf("identical clipboard handoff must be skipped, got typ=%d payload=%q", typ, payload)
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+
+	// --- client local file copy: announced only when the server requests it ---
 	fLocal := filepath.Join(t.TempDir(), "local.txt")
 	localData := []byte("local-data")
 	if err := os.WriteFile(fLocal, localData, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rawSetFiles(t, []string{fLocal})
+	_ = sc.nc.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if typ, payload, err := sc.ReadFrame(); err == nil {
+		t.Fatalf("file copy must not be announced before a screen switch, got typ=%d payload=%q", typ, payload)
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+
+	if err := sc.WriteFrame(MsgClipboardRequest, nil); err != nil {
+		t.Fatal(err)
+	}
 	_ = sc.nc.SetReadDeadline(time.Now().Add(3 * time.Second))
 	typ, payload, err = sc.ReadFrame()
 	if err != nil || typ != MsgFilesOffer {
-		t.Fatalf("expected offer from client file copy, got typ=%d err=%v", typ, err)
+		t.Fatalf("expected offer from client after clipboard request, got typ=%d err=%v", typ, err)
 	}
 	var offer FilesOffer
 	if err := json.Unmarshal(payload, &offer); err != nil {
@@ -596,6 +686,7 @@ func TestClientSessionInputClipboardAndFiles(t *testing.T) {
 	if typ2, p2, err2 := sc.ReadFrame(); err2 == nil {
 		t.Fatalf("unexpected frame %d after offer (%d bytes)", typ2, len(p2))
 	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
 	waitFor(t, 2*time.Second, func() bool { return rec.hasTransfer("send", "pending") }, "send pending event")
 
 	mustWriteJSON(t, sc, MsgFilePull, FilePull{ID: offer.ID})

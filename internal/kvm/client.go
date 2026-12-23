@@ -213,14 +213,15 @@ func (c *Client) publish() {
 
 // clientSession is the live state of one client connection.
 type clientSession struct {
-	cli   *Client
-	conn  *Conn
-	done  chan struct{}
-	clip  *ClipboardWatcher
-	hub   *fileHub
-	recv  *fileReceiver
-	paste *pasteManager
-	hooks *InputHooks
+	cli       *Client
+	conn      *Conn
+	done      chan struct{}
+	clip      *ClipboardWatcher
+	clipState clipSyncState
+	hub       *fileHub
+	recv      *fileReceiver
+	paste     *pasteManager
+	hooks     *InputHooks
 }
 
 func (cs *clientSession) readLoop() {
@@ -290,19 +291,31 @@ func (cs *clientSession) readLoop() {
 				inj.Key(vk, scan, ext, up)
 			}
 		case MsgClipboardText:
-			text := string(payload)
+			text, copiedAt := decodeClipboardText(payload)
+			if copiedAt.IsZero() {
+				copiedAt = time.Now()
+			}
 			cs.paste.ClearPending(true)
 			cs.hub.ClearOffers()
 			if err := cs.clip.SetText(text); err != nil {
 				c.cb.log("warn", "写入剪贴板失败: %v", err)
 			}
-			c.cb.clipboard(clipboardSummary("recv", clipboardContent{Text: text}))
+			fp := clipboardFingerprint(clipboardContent{Text: text})
+			cs.clipState.setOwn(fp, copiedAt)
+			cs.clipState.setPeer(fp, copiedAt)
+			c.cb.clipboard(clipboardSummaryAt("recv", clipboardContent{Text: text}, copiedAt))
 		case MsgClipboardClear:
 			cs.paste.ClearPending(true)
 			cs.hub.ClearOffers()
 			if err := cs.clip.Clear(); err != nil {
 				c.cb.log("warn", "清空剪贴板失败: %v", err)
 			}
+			cs.clipState.setOwn("", time.Now())
+			cs.clipState.setPeer("", time.Now())
+		case MsgClipboardRequest:
+			// The cursor is leaving the client screen: copy the client's
+			// current clipboard to the server.
+			go cs.handoffClipboardToServer()
 		case MsgFilesOffer:
 			var offer FilesOffer
 			if err := json.Unmarshal(payload, &offer); err != nil {
@@ -310,6 +323,12 @@ func (cs *clientSession) readLoop() {
 				continue
 			}
 			cs.paste.OnOffer(offer)
+			at := timeFromMillis(offer.CopiedAt)
+			if at.IsZero() {
+				at = time.Now()
+			}
+			cs.clipState.setOwn("", at)
+			cs.clipState.setPeer(filesOfferFingerprint(offer), at)
 		case MsgFileStart, MsgFileData, MsgFileEnd, MsgFilesDone, MsgFilesAbort:
 			cs.recv.Handle(typ, payload)
 		case MsgFilePull:
@@ -326,8 +345,11 @@ func (cs *clientSession) readLoop() {
 }
 
 // onLocalClipboard runs on the clipboard watcher goroutine whenever the local
-// clipboard changed by another application.
-func (cs *clientSession) onLocalClipboard(content clipboardContent) {
+// clipboard changed by another application. Clipboard sync is switch-based, so
+// a local change stays on this machine; it only invalidates a pending remote
+// offer and, when the content actually changed, previously announced local
+// file batches. Copying identical content again keeps the existing batch valid.
+func (cs *clientSession) onLocalClipboard(c clipboardContent) {
 	select {
 	case <-cs.done:
 		return
@@ -336,29 +358,12 @@ func (cs *clientSession) onLocalClipboard(content clipboardContent) {
 	if cs.paste == nil || cs.hub == nil {
 		return
 	}
-	c := cs.cli
-	// The local clipboard changed: any pending remote offer or older announced
-	// batch no longer matches what is on the clipboard.
+	at := time.Now()
+	if cs.clip != nil {
+		at = cs.clip.LastChange()
+	}
 	cs.paste.ClearPending(true)
-	cs.hub.ClearOffers()
-
-	if len(content.Files) > 0 {
-		c.cb.clipboard(clipboardSummary("send", content))
-		cs.hub.Announce(content.Files)
-		return
+	if cs.clipState.observeOwn(clipboardFingerprint(c), at) {
+		cs.hub.ClearOffers()
 	}
-	if content.Text != "" {
-		if len(content.Text) > maxClipboardText {
-			c.cb.log("warn", "剪贴板文本过大 (%d 字节)，已跳过同步", len(content.Text))
-			return
-		}
-		if err := cs.conn.WriteFrame(MsgClipboardText, []byte(content.Text)); err != nil {
-			c.cb.log("warn", "发送剪贴板文本失败: %v", err)
-			return
-		}
-		c.cb.clipboard(clipboardSummary("send", content))
-		return
-	}
-	// Empty clipboard or a format we do not sync (images, ...): tell the peer.
-	_ = cs.conn.WriteFrame(MsgClipboardClear, nil)
 }

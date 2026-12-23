@@ -111,9 +111,18 @@ func (pm *pasteManager) OnOffer(offer FilesOffer) {
 		Preview:   filesPreview(clean.Files),
 		Size:      len(clean.Files),
 		Time:      time.Now().Format("15:04:05"),
+		CopiedAt:  formatCopiedAt(offer.CopiedAt),
 	})
 	pm.cb.log("info", "收到对端文件清单: %d 个文件, %s（尚未传输；在资源管理器按 Ctrl+V 时直接下载到当前文件夹）", len(clean.Files), humanBytes(clean.TotalBytes))
 	pm.cb.transfer(TransferEvent{Direction: "recv", State: "pending", Index: 1, Count: len(clean.Files), Current: clean.Files[0].RelPath, BytesTotal: clean.TotalBytes})
+}
+
+// HasPending reports whether the local clipboard currently represents a
+// pending remote file offer (OnOffer cleared the OS clipboard for it).
+func (pm *pasteManager) HasPending() bool {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return pm.pending != nil
 }
 
 // ClearPending drops the pending offer (the clipboard was replaced or the

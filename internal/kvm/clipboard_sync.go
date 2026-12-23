@@ -1,0 +1,288 @@
+//go:build windows
+
+package kvm
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Clipboard sync is switch-based: each machine keeps its own clipboard while
+// the user works on it, and the clipboard of the screen being left is copied
+// to the screen being entered at every cursor switch.
+//
+//   - server -> client (cursor enters the client): the server reads its own
+//     clipboard and pushes it to the client;
+//   - client -> server (cursor leaves the client): the server sends
+//     MsgClipboardRequest and the client answers with its current clipboard.
+//
+// Text is written to the destination clipboard directly. Files are announced
+// as metadata only (same lazy flow as before): the destination clipboard is
+// cleared and pressing Ctrl+V pulls the contents from the source.
+//
+// Each session remembers the fingerprint and copy time of its own clipboard
+// and of what the peer's clipboard is believed to hold. When a fast
+// back-and-forth switch finds the same content on both sides, the handoff is
+// skipped so the same clipboard item is not copied repeatedly.
+
+// clipSyncState tracks the local clipboard fingerprint/copy time and the last
+// known peer clipboard fingerprint/copy time.
+type clipSyncState struct {
+	mu     sync.Mutex
+	ownFP  string
+	ownAt  time.Time
+	peerFP string
+	peerAt time.Time
+}
+
+// clipboardFingerprint returns a stable identity for a clipboard snapshot, or
+// "" when the clipboard is empty / holds an unsupported format.
+func clipboardFingerprint(c clipboardContent) string {
+	if len(c.Files) > 0 {
+		h := sha256.New()
+		h.Write([]byte("files\x00"))
+		for _, p := range c.Files {
+			h.Write([]byte(strings.ToLower(filepath.Clean(p))))
+			h.Write([]byte{0})
+		}
+		return "f:" + hex.EncodeToString(h.Sum(nil))
+	}
+	if c.Text != "" {
+		sum := sha256.Sum256([]byte(c.Text))
+		return "t:" + hex.EncodeToString(sum[:])
+	}
+	return ""
+}
+
+// filesOfferFingerprint identifies a received file offer (relative paths as
+// announced by the peer). It is kept separate from local file fingerprints
+// (which use absolute paths) to avoid false matches.
+func filesOfferFingerprint(offer FilesOffer) string {
+	h := sha256.New()
+	h.Write([]byte("offer\x00"))
+	for _, f := range offer.Files {
+		h.Write([]byte(strings.ToLower(f.RelPath)))
+		h.Write([]byte{0})
+	}
+	return "o:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// observeOwn records a local clipboard change and reports whether the content
+// fingerprint changed. Repeat copying of identical content keeps the earlier
+// copy time and returns false, so callers can keep existing file offers valid.
+func (st *clipSyncState) observeOwn(fp string, at time.Time) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now()
+	}
+	if st.ownFP == fp {
+		return false
+	}
+	st.ownFP, st.ownAt = fp, at
+	return true
+}
+
+func (st *clipSyncState) setOwn(fp string, at time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now()
+	}
+	st.ownFP, st.ownAt = fp, at
+}
+
+func (st *clipSyncState) setPeer(fp string, at time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if at.IsZero() {
+		at = time.Now()
+	}
+	st.peerFP, st.peerAt = fp, at
+}
+
+func (st *clipSyncState) peer() (string, time.Time) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.peerFP, st.peerAt
+}
+
+// syncOwnFromSnapshot reconciles the tracked local clipboard with a snapshot
+// taken at a screen switch (the watcher may not have polled the latest change
+// yet) and returns the fingerprint and copy time of the snapshot.
+func (st *clipSyncState) syncOwnFromSnapshot(c clipboardContent, observedAt time.Time) (string, time.Time) {
+	fp := clipboardFingerprint(c)
+	if fp == "" {
+		return "", time.Time{}
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.ownFP != fp {
+		if observedAt.IsZero() {
+			observedAt = time.Now()
+		}
+		st.ownFP, st.ownAt = fp, observedAt
+	}
+	return fp, st.ownAt
+}
+
+func timeFromMillis(ms int64) time.Time {
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+// formatCopiedAt formats a source-side copy time carried in a protocol frame.
+func formatCopiedAt(ms int64) string {
+	t := timeFromMillis(ms)
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("15:04:05")
+}
+
+func formatClock(t time.Time) string {
+	if t.IsZero() {
+		return "未知"
+	}
+	return t.Format("15:04:05")
+}
+
+// decodeClipboardText decodes a MsgClipboardText payload. Frames without the
+// JSON envelope (raw UTF-8 text) are accepted for robustness/tests.
+func decodeClipboardText(payload []byte) (string, time.Time) {
+	var ct ClipboardText
+	if err := json.Unmarshal(payload, &ct); err == nil && ct.Text != "" {
+		return ct.Text, timeFromMillis(ct.CopiedAt)
+	}
+	return string(payload), time.Time{}
+}
+
+// pushClipboard copies one clipboard snapshot to the peer. Empty or
+// unsupported content (for example an image) is not propagated, so switching
+// screens never wipes the destination clipboard.
+func pushClipboard(conn *Conn, hub *fileHub, cb Callbacks, c clipboardContent, copiedAt time.Time) bool {
+	if len(c.Files) > 0 {
+		cb.clipboard(clipboardSummaryAt("send", c, copiedAt))
+		hub.Announce(c.Files, copiedAt)
+		return true
+	}
+	if c.Text != "" {
+		if len(c.Text) > maxClipboardText {
+			cb.log("warn", "剪贴板文本过大 (%d 字节)，已跳过同步", len(c.Text))
+			return false
+		}
+		if copiedAt.IsZero() {
+			copiedAt = time.Now()
+		}
+		if err := conn.WriteJSON(MsgClipboardText, ClipboardText{Text: c.Text, CopiedAt: copiedAt.UnixMilli()}); err != nil {
+			cb.log("warn", "发送剪贴板文本失败: %v", err)
+			return false
+		}
+		cb.clipboard(clipboardSummaryAt("send", c, copiedAt))
+		return true
+	}
+	return false
+}
+
+// handoffClipboardToClient pushes the server's current clipboard to the
+// client when the cursor enters the client screen. If the server clipboard is
+// a pending remote file offer originally copied on the client, the client
+// already owns that clipboard, so nothing is sent.
+func (s *serverSession) handoffClipboardToClient() {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	if s.conn == nil || s.clip == nil || s.hub == nil || s.paste == nil {
+		return
+	}
+	if s.paste.HasPending() {
+		return
+	}
+	c, err := s.clip.Snapshot()
+	if err != nil {
+		s.cb().log("warn", "切换屏幕读取本机剪贴板失败: %v", err)
+		return
+	}
+	fp, ownAt := s.clipState.syncOwnFromSnapshot(c, s.clip.LastChange())
+	if fp == "" {
+		return
+	}
+	peerFP, _ := s.clipState.peer()
+	if fp == peerFP {
+		s.cb().log("info", "切屏剪贴板：被控端已持有相同内容（复制于 %s），跳过重复同步", formatClock(ownAt))
+		return
+	}
+	if pushClipboard(s.conn, s.hub, s.cb(), c, ownAt) {
+		s.clipState.setPeer(fp, ownAt)
+		if len(c.Files) > 0 {
+			s.cb().log("info", "已随切屏把本机剪贴板文件清单同步到被控端（复制于 %s，粘贴时传输内容）", formatClock(ownAt))
+		} else {
+			s.cb().log("info", "已随切屏把本机剪贴板文本同步到被控端（复制于 %s）", formatClock(ownAt))
+		}
+	}
+}
+
+// requestClientClipboard asks the client for its current clipboard when the
+// cursor leaves the client screen and returns to the server.
+func (s *serverSession) requestClientClipboard() {
+	select {
+	case <-s.done:
+		return
+	default:
+	}
+	if s.conn == nil {
+		return
+	}
+	if err := s.conn.WriteFrame(MsgClipboardRequest, nil); err != nil {
+		s.cb().log("warn", "请求被控端同步剪贴板失败: %v", err)
+	}
+}
+
+// handoffClipboardToServer answers MsgClipboardRequest: the client's current
+// clipboard is copied to the server. If the client clipboard is a pending
+// remote file offer announced by the server, the server already has that
+// clipboard, so nothing is sent.
+func (cs *clientSession) handoffClipboardToServer() {
+	select {
+	case <-cs.done:
+		return
+	default:
+	}
+	if cs.conn == nil || cs.clip == nil || cs.hub == nil || cs.paste == nil {
+		return
+	}
+	if cs.paste.HasPending() {
+		return
+	}
+	c, err := cs.clip.Snapshot()
+	if err != nil {
+		cs.cli.cb.log("warn", "切换屏幕读取本机剪贴板失败: %v", err)
+		return
+	}
+	fp, ownAt := cs.clipState.syncOwnFromSnapshot(c, cs.clip.LastChange())
+	if fp == "" {
+		return
+	}
+	peerFP, _ := cs.clipState.peer()
+	if fp == peerFP {
+		cs.cli.cb.log("info", "切屏剪贴板：主控端已持有相同内容（复制于 %s），跳过重复同步", formatClock(ownAt))
+		return
+	}
+	if pushClipboard(cs.conn, cs.hub, cs.cli.cb, c, ownAt) {
+		cs.clipState.setPeer(fp, ownAt)
+		if len(c.Files) > 0 {
+			cs.cli.cb.log("info", "已随切屏把本机剪贴板文件清单同步到主控端（复制于 %s，粘贴时传输内容）", formatClock(ownAt))
+		} else {
+			cs.cli.cb.log("info", "已随切屏把本机剪贴板文本同步到主控端（复制于 %s）", formatClock(ownAt))
+		}
+	}
+}

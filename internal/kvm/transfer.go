@@ -111,7 +111,8 @@ func newFileHub(conn *Conn, cb Callbacks) *fileHub {
 }
 
 // Announce collects the copied files and sends only their metadata to the peer.
-func (h *fileHub) Announce(paths []string) {
+// copiedAt is the source-side copy time carried in the offer (optional).
+func (h *fileHub) Announce(paths []string, copiedAt time.Time) {
 	items := collectFiles(paths)
 	if len(items) == 0 {
 		h.cb.log("warn", "复制的文件不存在或为空，已跳过")
@@ -121,6 +122,9 @@ func (h *fileHub) Announce(paths []string) {
 	for _, it := range items {
 		offer.Files = append(offer.Files, FileMeta{RelPath: it.rel, Size: it.size})
 		offer.TotalBytes += it.size
+	}
+	if !copiedAt.IsZero() {
+		offer.CopiedAt = copiedAt.UnixMilli()
 	}
 
 	h.mu.Lock()
@@ -641,6 +645,16 @@ func clipboardSummary(direction string, c clipboardContent) ClipboardEvent {
 	} else {
 		ev.Kind = "text"
 		ev.Size = len([]rune(c.Text))
+	}
+	return ev
+}
+
+// clipboardSummaryAt builds a ClipboardEvent that also carries the source-side
+// copy time.
+func clipboardSummaryAt(direction string, c clipboardContent, copiedAt time.Time) ClipboardEvent {
+	ev := clipboardSummary(direction, c)
+	if !copiedAt.IsZero() {
+		ev.CopiedAt = copiedAt.Format("15:04:05")
 	}
 	return ev
 }

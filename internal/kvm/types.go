@@ -65,6 +65,9 @@ type ClipboardEvent struct {
 	Preview   string `json:"preview"`
 	Size      int    `json:"size"` // rune count for text, file count for files
 	Time      string `json:"time"`
+	// CopiedAt is the source-side copy time (HH:MM:SS) carried with the
+	// clipboard handoff, when known; Time is when the handoff happened.
+	CopiedAt string `json:"copiedAt,omitempty"`
 }
 
 // TransferEvent reports file-transfer progress.

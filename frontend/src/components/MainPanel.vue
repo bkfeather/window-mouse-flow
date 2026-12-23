@@ -446,7 +446,7 @@ onBeforeUnmount(() => {
 
           <p class="card-desc">
             鼠标移动到本机屏幕<strong>{{ side === 'right' ? '右' : '左' }}</strong>边缘时会进入被控端屏幕；
-            在被控端屏幕的另一侧边缘移出即可返回本机。剪贴板文本与复制文件的清单会自动同步，文件内容在对端按 <kbd>Ctrl+V</kbd> 时才传输。
+            在被控端屏幕的另一侧边缘移出即可返回本机。切屏时会把原屏幕当前剪贴板复制到新屏幕：文本直接写入，文件只同步清单，对端按 <kbd>Ctrl+V</kbd> 时才传输内容；两边内容相同会跳过重复同步。
           </p>
 
           <div class="form-grid">
@@ -486,14 +486,14 @@ onBeforeUnmount(() => {
               <span class="card-icon">💻</span>
               <div>
                 <h2>被控端 · 客户端</h2>
-                <p class="card-sub">接受主控端的键鼠控制，并双向同步剪贴板与文件</p>
+                <p class="card-sub">接受主控端的键鼠控制，切屏时同步剪贴板与文件</p>
               </div>
             </div>
             <span v-if="clientActive" class="chip chip-ok">已连接</span>
           </div>
 
           <p class="card-desc">
-            连接后主控端的鼠标进入本屏幕，键盘输入会注入本机；在本机复制的文本或文件会自动同步给主控端。
+            连接后主控端的鼠标进入本屏幕，键盘输入会注入本机；在本机复制的文本或文件会在切回主控端时同步给主控端。
             主控端复制的文件在本机按 <kbd>Ctrl+V</kbd> 时才会下载：在资源管理器里直接写入当前文件夹，在其他程序中先下载到临时目录并放入剪贴板。
           </p>
 
@@ -638,14 +638,14 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-if="clipEvents.length === 0" class="empty">
-            连接建立后，复制的文本与文件清单会自动同步到对端；文件内容在对端粘贴时才传输。
+            复制内容先留在本机剪贴板；切换屏幕时把原屏幕当前剪贴板复制到新屏幕（文本直接写入，文件只传清单、粘贴时再拉取内容），相同内容自动跳过。
           </div>
           <ul v-else class="clip-list">
             <li v-for="c in clipEvents" :key="c.id" class="clip-item">
               <span class="clip-dir" :class="c.direction">{{ c.direction === 'send' ? '→ 发送' : '← 接收' }}</span>
               <span class="clip-kind">{{ c.kind === 'files' ? `文件 ×${c.size}` : `文本 ${c.size} 字` }}</span>
               <span class="clip-preview" :title="c.preview">{{ c.preview }}</span>
-              <span class="clip-time">{{ c.time }}</span>
+              <span class="clip-time" :title="c.copiedAt ? `同步于 ${c.time}` : ''">{{ c.copiedAt ? `复制于 ${c.copiedAt}` : c.time }}</span>
             </li>
           </ul>
         </section>

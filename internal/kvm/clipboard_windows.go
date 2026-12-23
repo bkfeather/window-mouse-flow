@@ -53,20 +53,22 @@ type clipboardContent struct {
 // and reports external changes. Writes done through SetText/SetFiles are not
 // reported back, which prevents sync echo loops.
 type ClipboardWatcher struct {
-	mu       sync.Mutex
-	lastSeq  uint32
-	onChange func(clipboardContent)
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	mu         sync.Mutex
+	lastSeq    uint32
+	lastChange time.Time
+	onChange   func(clipboardContent)
+	stopCh     chan struct{}
+	stopOnce   sync.Once
 }
 
 // StartClipboardWatcher starts polling the clipboard. onChange is invoked
 // synchronously from the polling goroutine for every external change.
 func StartClipboardWatcher(onChange func(clipboardContent)) *ClipboardWatcher {
 	w := &ClipboardWatcher{
-		lastSeq:  clipboardSeq(),
-		onChange: onChange,
-		stopCh:   make(chan struct{}),
+		lastSeq:    clipboardSeq(),
+		lastChange: time.Now(),
+		onChange:   onChange,
+		stopCh:     make(chan struct{}),
 	}
 	go w.loop()
 	return w
@@ -124,6 +126,7 @@ func (w *ClipboardWatcher) pollOnce() {
 	content, _ := readClipboardLocked()
 	closeClipboard()
 	w.lastSeq = seq
+	w.lastChange = time.Now()
 	cb := w.onChange
 	w.mu.Unlock()
 	if cb == nil {
@@ -132,6 +135,29 @@ func (w *ClipboardWatcher) pollOnce() {
 	// An empty content (no text, no file list) means the clipboard was cleared
 	// or now holds a format we do not sync; callers still need to know.
 	cb(content)
+}
+
+// LastChange returns the time the watcher last observed an external copy or
+// applied a clipboard write. Windows exposes no copy timestamp, so this is the
+// best available approximation of when the latest item was copied.
+func (w *ClipboardWatcher) LastChange() time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.lastChange
+}
+
+// Snapshot reads the current clipboard content without touching change
+// tracking. It is used at screen switches to copy the "latest item" of the
+// screen being left to the other machine.
+func (w *ClipboardWatcher) Snapshot() (clipboardContent, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := openClipboard(); err != nil {
+		return clipboardContent{}, err
+	}
+	content, err := readClipboardLocked()
+	closeClipboard()
+	return content, err
 }
 
 // Clear empties the clipboard. The change is not reported to onChange.
@@ -144,6 +170,7 @@ func (w *ClipboardWatcher) Clear() error {
 	procEmptyClipboard.Call()
 	closeClipboard()
 	w.lastSeq = clipboardSeq()
+	w.lastChange = time.Now()
 	return nil
 }
 
@@ -160,6 +187,7 @@ func (w *ClipboardWatcher) SetText(text string) error {
 		return err
 	}
 	w.lastSeq = clipboardSeq()
+	w.lastChange = time.Now()
 	return nil
 }
 
@@ -177,6 +205,7 @@ func (w *ClipboardWatcher) SetFiles(paths []string) error {
 		return err
 	}
 	w.lastSeq = clipboardSeq()
+	w.lastChange = time.Now()
 	return nil
 }
 
