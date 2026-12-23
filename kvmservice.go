@@ -16,7 +16,7 @@ import (
 )
 
 // appVersion 是当前程序版本号（与 build/config.yml 中的 version 保持一致）。
-const appVersion = "1.1.0"
+const appVersion = "1.2.0"
 
 const (
 	// configGroup / configKey 是本地配置数据库中的 bucket 与记录名
