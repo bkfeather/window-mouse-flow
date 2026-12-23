@@ -218,6 +218,29 @@ function errText(e: unknown): string {
   return String(e)
 }
 
+const helperInstalling = ref(false)
+
+async function installHelper() {
+  if (helperInstalling.value) return
+  helperInstalling.value = true
+  try {
+    await FlowService.InstallHelper()
+    addLog('info', '已请求以管理员身份安装权限助手，请在 UAC 弹窗中点击「是」')
+    // 等服务安装并连上后刷新状态
+    setTimeout(async () => {
+      try {
+        info.value = await FlowService.GetLocalInfo()
+      } catch {
+        /* ignore */
+      }
+      helperInstalling.value = false
+    }, 4500)
+  } catch (e) {
+    addLog('error', errText(e))
+    helperInstalling.value = false
+  }
+}
+
 async function startServer() {
   busy.value = true
   try {
@@ -549,6 +572,23 @@ onBeforeUnmount(() => {
             <div>
               <dt>配置数据库</dt>
               <dd class="mono">{{ info?.dbPath || '-' }}</dd>
+            </div>
+            <div>
+              <dt>权限助手</dt>
+              <dd class="helper-cell">
+                <span class="helper-state" :class="{ ok: info?.helperConnected }">
+                  {{ info?.helperConnected ? '已连接 · 可控制 UAC 弹窗与管理员窗口' : '未连接 · 仅能控制普通窗口' }}
+                </span>
+                <button
+                  v-if="!info?.helperConnected"
+                  class="mini-btn"
+                  type="button"
+                  :disabled="helperInstalling"
+                  @click="installHelper"
+                >
+                  {{ helperInstalling ? '安装中…' : '安装/修复' }}
+                </button>
+              </dd>
             </div>
           </dl>
         </section>

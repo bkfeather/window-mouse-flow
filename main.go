@@ -3,6 +3,7 @@ package main
 import (
 	"embed"
 	"log"
+	"os"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -31,6 +32,11 @@ func init() {
 }
 
 func main() {
+	// 权限助手相关模式（服务 / worker / 安装卸载）不启动 Wails 界面。
+	if handleHelperArgs(os.Args[1:]) {
+		return
+	}
+
 	svc := NewFlowService()
 
 	app := application.New(application.Options{

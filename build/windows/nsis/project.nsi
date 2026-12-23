@@ -90,9 +90,32 @@ Section
 
     !insertmacro wails.webview2runtime
 
+    ; Stop and remove an existing permission helper service before replacing files
+    ; (its SYSTEM workers run from $INSTDIR\${PRODUCT_EXECUTABLE} and would lock the exe).
+    ; Only touch the service when it is already registered, so a first-time install
+    ; does not log "sc stop/delete: error 1060" in the installer details.
+    !if "${WAILS_INSTALL_SCOPE}" != "user"
+        ClearErrors
+        ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\GoDeskFlowHelper" "ImagePath"
+        ${If} $0 != ""
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" stop GoDeskFlowHelper'
+            Sleep 1000
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" delete GoDeskFlowHelper'
+            Sleep 400
+        ${EndIf}
+    !endif
+
     SetOutPath $INSTDIR
-    
+
     !insertmacro wails.files
+
+    ; Register and start the SYSTEM permission helper service. It injects input
+    ; on the UAC secure desktop and into elevated windows for this machine as a
+    ; controlled client (requires the admin token of a machine-scope install).
+    !if "${WAILS_INSTALL_SCOPE}" != "user"
+        nsExec::ExecToLog '"$INSTDIR\${PRODUCT_EXECUTABLE}" --install-helper-silent'
+        DetailPrint "Permission helper service installed (GoDeskFlowHelper)"
+    !endif
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
@@ -109,8 +132,19 @@ Section
     !insertmacro wails.writeUninstaller
 SectionEnd
 
-Section "uninstall" 
+Section "uninstall"
     !insertmacro wails.setShellContext
+
+    ; Stop and remove the permission helper service (only if it is registered).
+    !if "${WAILS_INSTALL_SCOPE}" != "user"
+        ClearErrors
+        ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\GoDeskFlowHelper" "ImagePath"
+        ${If} $0 != ""
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" stop GoDeskFlowHelper'
+            Sleep 1000
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" delete GoDeskFlowHelper'
+        ${EndIf}
+    !endif
 
     RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
 

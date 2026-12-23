@@ -11,6 +11,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"changeme/internal/configdb"
+	"changeme/internal/helper"
 	"changeme/internal/kvm"
 )
 
@@ -101,29 +102,32 @@ type FlowService struct {
 	logs           []kvm.LogEvent
 	autoCancel     context.CancelFunc
 
-	popup     *transferPopup
-	transfers map[string]kvm.TransferEvent // 各方向最近一次文件传输状态
+	popup       *transferPopup
+	transfers   map[string]kvm.TransferEvent // 各方向最近一次文件传输状态
+	helperProxy *helper.Proxy                // SYSTEM 权限助手转发器（UAC 安全桌面 / 管理员窗口注入）
 }
 
 // LocalInfo describes this machine for the UI.
 type LocalInfo struct {
-	Name        string   `json:"name"`
-	IPs         []string `json:"ips"`
-	ScreenW     int      `json:"screenW"`
-	ScreenH     int      `json:"screenH"`
-	DefaultPort int      `json:"defaultPort"`
-	RecvDir     string   `json:"recvDir"`
-	Hotkey      string   `json:"hotkey"`
-	DBPath      string   `json:"dbPath"`
-	Version     string   `json:"version"`
+	Name            string   `json:"name"`
+	IPs             []string `json:"ips"`
+	ScreenW         int      `json:"screenW"`
+	ScreenH         int      `json:"screenH"`
+	DefaultPort     int      `json:"defaultPort"`
+	RecvDir         string   `json:"recvDir"`
+	Hotkey          string   `json:"hotkey"`
+	DBPath          string   `json:"dbPath"`
+	Version         string   `json:"version"`
+	HelperConnected bool     `json:"helperConnected"`
 }
 
 // NewFlowService creates the service with an idle status.
 func NewFlowService() *FlowService {
 	return &FlowService{
-		status:    kvm.Status{State: kvm.StateStopped},
-		cfg:       defaultConfig(),
-		transfers: map[string]kvm.TransferEvent{},
+		status:      kvm.Status{State: kvm.StateStopped},
+		cfg:         defaultConfig(),
+		transfers:   map[string]kvm.TransferEvent{},
+		helperProxy: helper.NewProxy(kvm.LocalInjector()),
 	}
 }
 
@@ -567,6 +571,7 @@ func (s *FlowService) autoConnectClient(ctx context.Context, addr, name string) 
 		}
 		attempt++
 		cli := kvm.NewClient(kvm.Config{Role: kvm.RoleClient, Name: name, ServerAddr: addr}, s.callbacks())
+		cli.SetInputInjector(s.helperProxy)
 		s.mu.Lock()
 		if ctx.Err() != nil {
 			s.mu.Unlock()
@@ -726,6 +731,7 @@ func (s *FlowService) connect(addr string, name string) (kvm.Status, error) {
 		Name:       name,
 		ServerAddr: addr,
 	}, s.callbacks())
+	cli.SetInputInjector(s.helperProxy)
 
 	s.mu.Lock()
 	s.client = cli
@@ -736,6 +742,15 @@ func (s *FlowService) connect(addr string, name string) (kvm.Status, error) {
 		return cli.Status(), err
 	}
 	return cli.Status(), nil
+}
+
+// InstallHelper launches an elevated copy of this program to install or
+// repair the SYSTEM permission helper service (a UAC prompt is shown).
+func (s *FlowService) InstallHelper() error {
+	if err := helper.RelaunchElevated("--install-helper"); err != nil {
+		return fmt.Errorf("启动权限助手安装程序失败: %w", err)
+	}
+	return nil
 }
 
 // Disconnect closes the client connection.
@@ -761,16 +776,19 @@ func (s *FlowService) GetLocalInfo() LocalInfo {
 	w, h := kvm.LocalScreenSize()
 	s.mu.Lock()
 	dbPath := s.dbPath
+	proxy := s.helperProxy
 	s.mu.Unlock()
+	helperConnected := proxy != nil && proxy.EnsureConnected()
 	return LocalInfo{
-		Name:        kvm.DefaultName(),
-		IPs:         kvm.LocalIPs(),
-		ScreenW:     w,
-		ScreenH:     h,
-		DefaultPort: kvm.DefaultPort,
-		RecvDir:     kvm.RecvDir(),
-		Hotkey:      kvm.HotkeyLabel,
-		DBPath:      dbPath,
-		Version:     appVersion,
+		Name:            kvm.DefaultName(),
+		IPs:             kvm.LocalIPs(),
+		ScreenW:         w,
+		ScreenH:         h,
+		DefaultPort:     kvm.DefaultPort,
+		RecvDir:         kvm.RecvDir(),
+		Hotkey:          kvm.HotkeyLabel,
+		DBPath:          dbPath,
+		Version:         appVersion,
+		HelperConnected: helperConnected,
 	}
 }

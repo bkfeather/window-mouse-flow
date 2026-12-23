@@ -27,6 +27,22 @@ type Client struct {
 	message  string
 	peerName string
 	peerAddr string
+	injector InputInjector
+}
+
+// SetInputInjector overrides where received input events are injected (for
+// example a proxy that forwards them to the SYSTEM permission helper). It must
+// be called before Connect. A nil injector keeps the default SendInput path.
+func (c *Client) SetInputInjector(inj InputInjector) {
+	c.mu.Lock()
+	c.injector = inj
+	c.mu.Unlock()
+}
+
+func (c *Client) inputInjector() InputInjector {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.injector
 }
 
 // NewClient creates a client endpoint. Call Connect to dial the server.
@@ -243,6 +259,10 @@ func (cs *clientSession) readLoop() {
 		}
 	}()
 
+	inj := c.inputInjector()
+	if inj == nil {
+		inj = LocalInjector()
+	}
 	for {
 		typ, payload, err := conn.ReadFrame()
 		if err != nil {
@@ -255,19 +275,19 @@ func (cs *clientSession) readLoop() {
 		case MsgPong:
 		case MsgMouseAbs:
 			if nx, ny, derr := decodeMouseAbs(payload); derr == nil {
-				injectMouseAbsFn(nx, ny)
+				inj.MouseAbs(nx, ny)
 			}
 		case MsgMouseButton:
 			if b, down, derr := decodeMouseButton(payload); derr == nil {
-				injectMouseButtonFn(b, down)
+				inj.MouseButton(b, down)
 			}
 		case MsgMouseWheel:
 			if dx, dy, derr := decodeMouseWheel(payload); derr == nil {
-				injectMouseWheelFn(dx, dy)
+				inj.MouseWheel(dx, dy)
 			}
 		case MsgKey:
 			if vk, scan, ext, up, derr := decodeKey(payload); derr == nil {
-				injectKeyFn(vk, scan, ext, up)
+				inj.Key(vk, scan, ext, up)
 			}
 		case MsgClipboardText:
 			text := string(payload)

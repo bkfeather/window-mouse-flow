@@ -12,6 +12,18 @@
   - 光标到达屏幕边缘（右侧或左侧，可在界面选择）自动进入 / 离开被控端；支持多显示器虚拟桌面边界
   - 被控端通过 `SendInput` 注入绝对坐标鼠标移动、按键、滚轮（含横向滚轮）与键盘事件
   - 紧急切回本机：主控端在被控状态下按 `Ctrl+Alt+F12`
+- **权限助手（UAC 安全桌面 / 管理员窗口可被控）**
+  - 背景：普通用户进程的 `SendInput` 受 UIPI 限制无法向管理员窗口注入输入，且 UAC「权限获取」弹窗、锁屏界面运行在独立的 `Winlogon` 安全桌面，跨桌面无法注入
+  - 方案：安装 `GoDeskFlowHelper` Windows 服务（LocalSystem，自动启动）：
+    1. 服务通过 `WTSGetActiveConsoleSessionId` 找到当前控制台会话，打开该会话的 `winlogon.exe` 并复制其 SYSTEM 令牌
+    2. 服务用 `CreateProcessAsUserW` 以 SYSTEM 身份启动两个 worker 进程（用户会话内）：
+       - `--helper-worker`：`lpDesktop = winsta0\default`，负责普通桌面 / 管理员窗口（SYSTEM 完整性级别绕过 UIPI）
+       - `--helper-worker-secure`：`lpDesktop = WinSta0\Winlogon`，进程初始线程天生属于安全桌面，专门负责 UAC 弹窗 / 锁屏界面注入
+       （不让 Go 线程用 `SetThreadDesktop` 切换桌面：实测在 Go 运行时线程上会返回 `ERROR_BUSY 170`，采用 Deskflow / TigerVNC 同款的「每个桌面一个专属执行体」做法更可靠）
+    3. default worker 监听命名管道 `\\.\pipe\godeskflow-helper`，注入前用 `OpenInputDesktop` / `GetUserObjectInformation` 判断当前输入桌面：是 `Winlogon` 就把帧转发到安全桌面 worker 的管道 `\\.\pipe\godeskflow-helper-secure`，否则本进程 `SendInput`；两个 worker 由服务守护，退出或切换会话自动重启
+    4. 被控端 GUI 客户端把收到的键鼠事件经命名管道转发给助手注入；助手未安装/不可达时回退为原进程内 `SendInput`（普通窗口仍可控制）
+  - machine 范围的 NSIS 安装包会自动安装并启动该服务（升级前先停止删除旧服务），卸载时停止并删除服务；用户态安装或在界面「本机信息 → 权限助手 → 安装/修复」可弹出 UAC 提权安装，也可命令行执行 `window-mouse-flow.exe --install-helper` / `--uninstall-helper`
+  - 界面「权限助手」一栏显示状态（已连接 · 可控制 UAC 弹窗与管理员窗口 / 未连接 · 仅能控制普通窗口）；诊断日志：`%ProgramData%\GoDeskFlow\helper.log`
 - **剪贴板同步**
   - 复制文本（`CF_UNICODETEXT`）自动同步到对端，双向
   - 通过 `GetClipboardSequenceNumber` 轮询监视剪贴板；程序写入剪贴板时更新序号，避免回环重复发送
@@ -80,6 +92,7 @@ internal/kvm/
   paste.go                      待粘贴清单管理、Ctrl+V 拦截与粘贴执行（直写文件夹 / 临时目录回退）
   *_test.go                     协议、剪贴板、文件拉取、服务端/客户端会话、输入状态机、粘贴按键测试
 internal/configdb/              bbolt 本地配置数据库（lconf/conf.mdb，参考 go-voice-master）
+internal/helper/                权限助手：Windows 服务、SYSTEM worker、桌面切换注入、命名管道 IPC
 frontend/                       Vue3 控制面板界面 + 生成的 Wails 绑定
 build/windows/nsis/project.nsi  NSIS 安装包脚本（含安装写入/卸载清理开机自启动项）
 ```
@@ -133,6 +146,9 @@ KVM_LIVE_EXPLORER_TEST=1 go test ./internal/kvm/ -run TestLive -v -count=1
 - 文件粘贴需在接收端按 `Ctrl+V` 触发；资源管理器右键菜单粘贴与拖放不支持
 - 粘贴到「此电脑 / 快速访问 / 回收站」等非文件系统路径的资源管理器窗口时无法解析目标文件夹，会退回「临时目录 + 剪贴板 + 重放 Ctrl+V」方式
 - 相对鼠标移动依赖主控端每帧回中（warp anchor）的方式累积位移，在高 DPI 缩放不一致的两台机器间按比例映射
+- 权限助手未覆盖 `Ctrl+Alt+Del`（Secure Attention Sequence 需 `SendSAS`，仅 UIAccess 进程可调用）；UAC 弹窗、锁屏/登录界面的鼠标键盘可通过 Winlogon 桌面注入
+- 权限助手服务的命名管道允许本机已认证用户连接（同用户进程可借此向安全桌面注入输入，属此类 SYSTEM 助手方案的固有限制；管道已拒绝远程客户端）
+- 用户态（`INSTALL_SCOPE=user`）安装包不会注册服务，需要管理员权限时可在界面里点「安装/修复」提权安装
 - 开机自启动写入的是当前用户（HKCU）启动项：默认的 machine 范围安装包在管理员账户下安装时，该项属于执行安装的账户
 - 配置数据库位于 `%APPDATA%\GoDeskFlow\lconf\conf.mdb`（每用户一份）；bbolt 有文件锁，同时运行两个实例时后启动的实例无法打开数据库（仍可正常使用，但配置不会持久化）
 - `go vet` 会对 Win32 `uintptr → unsafe.Pointer` 的标准系统调用转换给出 4 条 `possible misuse of unsafe.Pointer` 提示，属预期用法

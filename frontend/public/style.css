@@ -1026,3 +1026,43 @@ body:has(.popup) {
     font-weight: 700;
     color: var(--text);
 }
+
+/* ---------------- permission helper status ---------------- */
+
+.helper-cell {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.helper-state {
+    color: var(--warn);
+    font-size: 12px;
+}
+
+.helper-state.ok {
+    color: var(--ok);
+}
+
+.mini-btn {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 7px;
+    border: 1px solid rgba(76, 194, 255, 0.45);
+    background: rgba(76, 194, 255, 0.12);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.mini-btn:hover:not(:disabled) {
+    background: rgba(76, 194, 255, 0.22);
+}
+
+.mini-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
