@@ -6,12 +6,12 @@
 name: "window-mouse-flow"
 arch: ${GOARCH}
 platform: "linux"
-version: "1.2.0"
+version: "1.2.1"
 section: "default"
 priority: "extra"
 maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
-description: "DeskFlow 风格的键鼠共享、剪贴板同步与文件互传工具"
-vendor: "GoDeskFlow"
+description: "WindowMouseFlow - 键鼠共享、剪贴板同步与文件互传工具"
+vendor: "WindowMouseFlow"
 homepage: "https://wails.io"
 license: "MIT"
 release: "1"

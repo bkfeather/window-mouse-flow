@@ -5,26 +5,26 @@
 		<key>CFBundleExecutable</key>
 		<string>window-mouse-flow</string>
 		<key>CFBundleGetInfoString</key>
-		<string>GoDeskFlow - keyboard/mouse sharing, clipboard sync and file copy</string>
+		<string>WindowMouseFlow - keyboard/mouse sharing, clipboard sync and file copy</string>
 		<key>CFBundleIconFile</key>
 		<string>icons</string>
 		<key>CFBundleIconName</key>
 		<string>appicon</string>
 		<key>CFBundleIdentifier</key>
-		<string>com.godeskflow.app</string>
+		<string>com.windowmouseflow.app</string>
 		<key>CFBundleName</key>
-		<string>GoDeskFlow</string>
+		<string>WindowMouseFlow</string>
 		<key>CFBundlePackageType</key>
 		<string>APPL</string>
 		<key>CFBundleShortVersionString</key>
-		<string>1.2.0</string>
+		<string>1.2.1</string>
 		<key>CFBundleVersion</key>
-		<string>1.2.0</string>
+		<string>1.2.1</string>
 		<key>LSMinimumSystemVersion</key>
 		<string>12.0.0</string>
 		<key>NSHighResolutionCapable</key>
 		<string>true</string>
 		<key>NSHumanReadableCopyright</key>
-		<string>(c) 2026, GoDeskFlow</string>
+		<string>(c) 2026, WindowMouseFlow</string>
 	</dict>
 </plist>
