@@ -204,17 +204,18 @@ type outEvent struct {
 }
 
 type serverSession struct {
-	srv       *Server
-	conn      *Conn
-	peer      Handshake
-	outCh     chan outEvent
-	clip      *ClipboardWatcher
-	clipState clipSyncState
-	hub       *fileHub
-	recv      *fileReceiver
-	paste     *pasteManager
-	hooks     *InputHooks
-	remote    atomic.Bool
+	srv        *Server
+	conn       *Conn
+	peer       Handshake
+	outCh      chan outEvent
+	clip       *ClipboardWatcher
+	clipState  clipSyncState
+	clipWorker *clipWorker
+	hub        *fileHub
+	recv       *fileReceiver
+	paste      *pasteManager
+	hooks      *InputHooks
+	remote     atomic.Bool
 
 	done       chan struct{}
 	closeOnce  sync.Once
@@ -252,6 +253,7 @@ func (s *serverSession) run() {
 	s.recv = newFileReceiver(RecvDir(), s.cb())
 	s.clip = StartClipboardWatcher(s.onLocalClipboard)
 	s.paste = newPasteManager(s.conn, s.cb(), s.clip, s.hub, s.recv)
+	s.clipWorker = newClipWorker(s.runClipTask)
 
 	// --- low-level input hooks ---
 	st := newInputState(s)
@@ -306,6 +308,9 @@ func (s *serverSession) close(err error) {
 		s.remote.Store(false)
 		close(s.done)
 		_ = s.conn.Close()
+		if s.clipWorker != nil {
+			s.clipWorker.close()
+		}
 		if s.paste != nil {
 			s.paste.Close()
 		}
@@ -598,8 +603,9 @@ func (st *inputState) enterRemote(fromY int32) {
 	st.sendAbs()
 
 	// Hand the clipboard of the screen being left (server) to the screen being
-	// entered (client).
-	go s.handoffClipboardToClient()
+	// entered (client). The serial clipboard worker waits for any in-flight
+	// clipboard operation and coalesces rapid switches to the latest direction.
+	s.submitClip(clipTaskPushToClient)
 	go s.srv.cb.logf("info", fmt.Sprintf("鼠标已切换到被控端，按 %s 可立即切回本机", HotkeyLabel))
 	go s.srv.setRemote(s, true)
 }
@@ -672,7 +678,8 @@ func (st *inputState) leaveRemote() {
 	setCursorPosFn(lx, ly)
 
 	// Hand the clipboard of the screen being left (client) back to the server.
-	go s.requestClientClipboard()
+	// Queued on the same serial clipboard worker.
+	s.submitClip(clipTaskRequestClient)
 	go s.srv.cb.logf("info", "鼠标已切回本机")
 	go s.srv.setRemote(s, false)
 }

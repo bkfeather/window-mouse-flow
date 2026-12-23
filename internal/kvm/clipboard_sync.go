@@ -131,6 +131,114 @@ func (st *clipSyncState) syncOwnFromSnapshot(c clipboardContent, observedAt time
 	return fp, st.ownAt
 }
 
+// clipTask identifies one clipboard handoff operation triggered by a screen
+// switch.
+type clipTask uint8
+
+const (
+	clipTaskPushToClient  clipTask = iota + 1 // 服务端：把本机剪贴板推送给被控端
+	clipTaskRequestClient                     // 服务端：请求被控端回传当前剪贴板
+	clipTaskRespondServer                     // 被控端：响应 ClipboardRequest，回传当前剪贴板
+)
+
+// clipWorker serializes clipboard handoff operations triggered by screen
+// switches: only one clipboard copy/detection runs at a time. Switch requests
+// arriving while an operation is running are coalesced to the latest direction,
+// so after the current operation finishes the worker reads the old screen's
+// clipboard at that moment and copies it to the current screen. Even rapid
+// back-and-forth switching never runs two clipboard operations concurrently and
+// never queues stale work.
+type clipWorker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	pending bool
+	task    clipTask
+	closed  bool
+	done    chan struct{}
+}
+
+func newClipWorker(run func(clipTask)) *clipWorker {
+	w := &clipWorker{done: make(chan struct{})}
+	w.cond = sync.NewCond(&w.mu)
+	go w.loop(run)
+	return w
+}
+
+// submit requests a handoff operation. If the worker is busy, the request stays
+// pending and a newer switch direction replaces an older pending one.
+func (w *clipWorker) submit(task clipTask) {
+	w.mu.Lock()
+	if !w.closed {
+		w.pending = true
+		w.task = task
+	}
+	w.mu.Unlock()
+	w.cond.Signal()
+}
+
+func (w *clipWorker) loop(run func(clipTask)) {
+	defer close(w.done)
+	for {
+		w.mu.Lock()
+		for !w.closed && !w.pending {
+			w.cond.Wait()
+		}
+		if w.closed {
+			w.mu.Unlock()
+			return
+		}
+		task := w.task
+		w.pending = false
+		w.mu.Unlock()
+		run(task)
+	}
+}
+
+// close stops the worker and waits for the in-flight clipboard operation (if
+// any) to finish before returning.
+func (w *clipWorker) close() {
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
+	w.closed = true
+	w.pending = false
+	w.mu.Unlock()
+	w.cond.Signal()
+	<-w.done
+}
+
+// submitClip queues a switch-triggered clipboard operation on the serial
+// worker. Nil-safe so input-state unit tests can call enterRemote/leaveRemote
+// without a full session.
+func (s *serverSession) submitClip(task clipTask) {
+	if s.clipWorker != nil {
+		s.clipWorker.submit(task)
+	}
+}
+
+func (s *serverSession) runClipTask(task clipTask) {
+	switch task {
+	case clipTaskPushToClient:
+		s.handoffClipboardToClient()
+	case clipTaskRequestClient:
+		s.requestClientClipboard()
+	}
+}
+
+func (cs *clientSession) submitClip(task clipTask) {
+	if cs.clipWorker != nil {
+		cs.clipWorker.submit(task)
+	}
+}
+
+func (cs *clientSession) runClipTask(task clipTask) {
+	if task == clipTaskRespondServer {
+		cs.handoffClipboardToServer()
+	}
+}
+
 func timeFromMillis(ms int64) time.Time {
 	if ms <= 0 {
 		return time.Time{}

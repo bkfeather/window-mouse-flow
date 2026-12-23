@@ -151,6 +151,7 @@ func (c *Client) Connect() error {
 	// Clipboard sync + lazy file transfer.
 	cs.clip = StartClipboardWatcher(cs.onLocalClipboard)
 	cs.paste = newPasteManager(conn, c.cb, cs.clip, cs.hub, cs.recv)
+	cs.clipWorker = newClipWorker(cs.runClipTask)
 	// Keyboard hook that turns Ctrl+V with a pending file offer into a pull.
 	if hooks, herr := startInputHooksFn(InputHandler{OnKey: cs.paste.handleClientKey}); herr != nil {
 		c.cb.log("error", "安装粘贴拦截钩子失败，Ctrl+V 触发文件传输不可用: %v", herr)
@@ -213,15 +214,16 @@ func (c *Client) publish() {
 
 // clientSession is the live state of one client connection.
 type clientSession struct {
-	cli       *Client
-	conn      *Conn
-	done      chan struct{}
-	clip      *ClipboardWatcher
-	clipState clipSyncState
-	hub       *fileHub
-	recv      *fileReceiver
-	paste     *pasteManager
-	hooks     *InputHooks
+	cli        *Client
+	conn       *Conn
+	done       chan struct{}
+	clip       *ClipboardWatcher
+	clipState  clipSyncState
+	clipWorker *clipWorker
+	hub        *fileHub
+	recv       *fileReceiver
+	paste      *pasteManager
+	hooks      *InputHooks
 }
 
 func (cs *clientSession) readLoop() {
@@ -239,6 +241,9 @@ func (cs *clientSession) readLoop() {
 			cs.clip.Stop()
 		}
 		_ = conn.Close()
+		if cs.clipWorker != nil {
+			cs.clipWorker.close()
+		}
 
 		c.mu.Lock()
 		if c.conn == conn {
@@ -313,9 +318,9 @@ func (cs *clientSession) readLoop() {
 			cs.clipState.setOwn("", time.Now())
 			cs.clipState.setPeer("", time.Now())
 		case MsgClipboardRequest:
-			// The cursor is leaving the client screen: copy the client's
-			// current clipboard to the server.
-			go cs.handoffClipboardToServer()
+			// The cursor is leaving the client screen: queue the clipboard
+			// handoff on the serial worker.
+			cs.submitClip(clipTaskRespondServer)
 		case MsgFilesOffer:
 			var offer FilesOffer
 			if err := json.Unmarshal(payload, &offer); err != nil {

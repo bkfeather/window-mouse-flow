@@ -30,6 +30,7 @@
   - 鼠标切换屏幕时，把原屏幕当前剪贴板复制到新屏幕：文本（`CF_UNICODETEXT`）直接写入；文件/文件夹只同步清单（`FilesOffer`），在新屏幕按 `Ctrl+V` 时才拉取内容
   - 服务端记录本地剪贴板的复制时间（`GetClipboardSequenceNumber` 轮询观测时间）与内容指纹；被控端回传时也携带原复制时间；界面剪贴板记录显示「复制于 HH:MM:SS」
   - 去重：如果目标屏幕已经持有相同内容（内容指纹一致），切屏时跳过同步并记录日志；鼠标来回快速切换不会重复复制同一份剪贴板
+  - 串行执行：切屏触发的剪贴板交接由每会话一个 `clipWorker` 顺序执行，同一时间只做一次剪贴板检测/复制（底层 Win32 剪贴板读写另由 `ClipboardWatcher` 互斥锁保护）；如果当前操作尚未结束又发生切屏，会等待它完成后按最新切屏方向从旧屏幕同步到当前屏幕——无限次来回切屏也只是串行执行，中间方向自动合并，不并发、不积压过期任务
   - 通过 `GetClipboardSequenceNumber` 轮询监视剪贴板，程序写入剪贴板时更新序号，避免回环；空白或不同步格式（如图片）不会覆盖目标屏幕剪贴板
 - **本地配置数据库（bbolt，参考 go-voice-master）**
   - 使用纯 Go 的 bbolt 内嵌库把配置保存到 `%APPDATA%\WindowMouseFlow\lconf\conf.mdb`（目录/文件名/结构与 go-voice-master 的 `lconf/conf.mdb` 一致：bucket = group，记录名 = key + `.mcnf`，value = JSON，事务原子落盘）
