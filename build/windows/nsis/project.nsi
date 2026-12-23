@@ -95,6 +95,10 @@ Section
     nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
     Sleep 500
 
+    ; Remove the old elevated-start scheduled task so the new version recreates it
+    ; with the current install path the next time the app enables admin startup.
+    nsExec::Exec '"$SYSDIR\schtasks.exe" /Delete /TN "WindowMouseFlowElevated" /F'
+
     ; Stop and remove existing permission helper services before replacing files
     ; (their SYSTEM workers run from $INSTDIR\${PRODUCT_EXECUTABLE} and would lock the exe).
     ; Also removes the legacy GoDeskFlowHelper service from versions <= 1.2.0.
@@ -155,6 +159,9 @@ Section "uninstall"
     ; Close any running instances before removing files.
     nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
     Sleep 500
+
+    ; Remove the elevated-start scheduled task.
+    nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Delete /TN "WindowMouseFlowElevated" /F'
 
     ; Stop and remove the permission helper services (only if registered).
     !if "${WAILS_INSTALL_SCOPE}" != "user"

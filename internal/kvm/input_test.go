@@ -199,17 +199,17 @@ func TestInputStateLeftEdgeFlow(t *testing.T) {
 		t.Fatalf("left-side entry abs = (%d,%d), want (%d,0)", nx, ny, wantEntryNX)
 	}
 
-	// Entry lands a margin inside the remote screen, so a tiny rightward jitter
+	// Entry lands 2px inside the remote screen, so a 1px rightward jitter
 	// must NOT immediately return to the local machine.
-	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 960 + 5, Y: 540}) {
+	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 960 + 1, Y: 540}) {
 		t.Fatal("remote move must be blocked")
 	}
 	if !sess.remote.Load() {
-		t.Fatal("small jitter after entry must not leave the remote screen")
+		t.Fatal("1px jitter after entry must not leave the remote screen")
 	}
 	_ = drainEvents(sess)
 
-	// Moving past the margin to the far right edge crosses back to the local machine.
+	// Moving past the 2px margin to the right edge crosses back to the local machine.
 	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 960 + 40, Y: 540}) {
 		t.Fatal("remote move must be blocked")
 	}
@@ -237,5 +237,31 @@ func TestInputStateKeysIgnoredLocally(t *testing.T) {
 	time.Sleep(10 * time.Millisecond)
 	if evs := drainEvents(sess); len(evs) != 0 {
 		t.Fatalf("local keys must not be forwarded, got %d", len(evs))
+	}
+}
+
+// TestInputStateEdgeVerticalSlideTriggers verifies that once the cursor is
+// clamped at the shared edge (x cannot go further outward), sliding vertically
+// along the edge (dx == 0) still enters the remote screen instead of staying
+// stuck at the edge forever.
+func TestInputStateEdgeVerticalSlideTriggers(t *testing.T) {
+	// left side: cursor already at left edge, move vertically
+	st, sess, _ := newTestInputState(t, SideLeft)
+	st.prevX, st.prevY, st.lastX, st.lastY = 0, 100, 0, 100
+	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 0, Y: 120}) {
+		t.Fatal("vertical move at left edge must be blocked")
+	}
+	if !sess.remote.Load() {
+		t.Fatal("vertical slide at left edge must trigger enterRemote")
+	}
+
+	// right side: cursor already at right edge, move vertically
+	st, sess, _ = newTestInputState(t, SideRight)
+	st.prevX, st.prevY, st.lastX, st.lastY = 1919, 100, 1919, 100
+	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 1919, Y: 120}) {
+		t.Fatal("vertical move at right edge must be blocked")
+	}
+	if !sess.remote.Load() {
+		t.Fatal("vertical slide at right edge must trigger enterRemote")
 	}
 }

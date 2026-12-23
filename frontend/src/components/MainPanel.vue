@@ -46,6 +46,7 @@ const side = ref<'right' | 'left'>('right')
 const addr = ref('')
 const autoStart = ref(false)
 const autoConnect = ref(true)
+const runAsAdmin = ref(false)
 const lastMode = ref('')
 const busy = ref(false)
 
@@ -70,6 +71,7 @@ async function applyConfig(cfg: AppConfig) {
   addr.value = cfg.serverAddr
   autoStart.value = cfg.autoStart
   autoConnect.value = cfg.autoConnect
+  runAsAdmin.value = cfg.runAsAdmin
   lastMode.value = cfg.lastMode
   // Let the watchers flush while saving is suppressed.
   await nextTick()
@@ -87,6 +89,7 @@ async function persistConfig() {
       serverAddr: addr.value,
       autoStart: autoStart.value,
       autoConnect: autoConnect.value,
+      runAsAdmin: runAsAdmin.value,
       lastMode: lastMode.value,
     })
     saveError.value = ''

@@ -468,11 +468,11 @@ const (
 	vkRMenu    = 0xA5
 )
 
-// switchEdgeMargin 是切屏后光标落点距离共享屏幕边缘的像素边距（滞回区）：
-// 进入远端时虚拟光标落在远端屏幕内侧而不是正好停在退出边界，返回本机后
-// 光标也落在本机边缘内侧。这样鼠标在边缘轻微抖动不会立刻再次切屏，避免
-// 在边界来回弹跳、看起来“卡在边缘”。
-const switchEdgeMargin = 24
+// switchEdgeMargin 是切屏后光标落点距离共享屏幕边缘的像素边距：
+// 进入远端时虚拟光标落在远端屏幕内侧 2px（不再正好停在退出边界），返回
+// 本机后光标也落在本机边缘内侧 2px。只保留 2px 的滞回量，避免切换后光标
+// 突然弹离边缘太远，同时避免停在边界上因微小抖动立即可反向切屏。
+const switchEdgeMargin = 2
 
 type inputState struct {
 	sess   *serverSession
@@ -525,12 +525,15 @@ func (st *inputState) onMouse(ev MouseEvent) bool {
 			dx := ev.X - st.prevX
 			st.prevX, st.prevY = ev.X, ev.Y
 			st.lastX, st.lastY = ev.X, ev.Y
+			// 到达边缘时允许 dx == 0（沿边缘上下滑动）：光标贴在屏幕边缘后
+			// 系统会把 x 坐标钳制在边界，继续向外推鼠标不会产生 dx<0/>0 的
+			// 坐标变化；若只认严格向外 dx，光标会永远卡在边缘无法触发切屏。
 			if st.side == SideRight {
-				if ev.X >= st.screen.right-1 && dx > 0 {
+				if ev.X >= st.screen.right-1 && dx >= 0 {
 					st.enterRemote(ev.Y)
 					return true
 				}
-			} else if ev.X <= st.screen.left && dx < 0 {
+			} else if ev.X <= st.screen.left && dx <= 0 {
 				st.enterRemote(ev.Y)
 				return true
 			}

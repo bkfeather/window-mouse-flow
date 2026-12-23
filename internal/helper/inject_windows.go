@@ -15,13 +15,15 @@ import (
 var (
 	modUser32   = syscall.NewLazyDLL("user32.dll")
 	modKernel32 = syscall.NewLazyDLL("kernel32.dll")
+	modShell32  = syscall.NewLazyDLL("shell32.dll")
 
 	procSendInput          = modUser32.NewProc("SendInput")
 	procOpenInputDesktop   = modUser32.NewProc("OpenInputDesktop")
 	procGetUserObjectInfoW = modUser32.NewProc("GetUserObjectInformationW")
 	procCloseDesktop       = modUser32.NewProc("CloseDesktop")
 	procMessageBoxW        = modUser32.NewProc("MessageBoxW")
-	procShellExecuteW      = modUser32.NewProc("ShellExecuteW")
+	// ShellExecuteW 由 shell32.dll 导出（user32.dll 没有该导出，误绑定会在调用时 panic 导致进程直接退出）。
+	procShellExecuteW = modShell32.NewProc("ShellExecuteW")
 
 	procWTSGetActiveConsoleSessionId = modKernel32.NewProc("WTSGetActiveConsoleSessionId")
 	procCreateNamedPipeW             = modKernel32.NewProc("CreateNamedPipeW")

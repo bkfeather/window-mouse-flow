@@ -15,8 +15,8 @@ import (
 //	--install-helper-silent   安装/修复权限助手（NSIS 安装包调用，无消息框）
 //	--uninstall-helper        卸载权限助手（弹消息框）
 func handleHelperArgs(args []string) bool {
-	for _, a := range args {
-		switch a {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
 		case "--helper-service":
 			if err := helper.RunService(); err != nil {
 				helper.Logf("helper service 退出: %v", err)
@@ -53,6 +53,17 @@ func handleHelperArgs(args []string) bool {
 				helper.ShowMessage("WindowMouseFlow 权限助手", "卸载失败："+err.Error())
 			} else {
 				helper.ShowMessage("WindowMouseFlow 权限助手", "权限助手服务已卸载。")
+			}
+			return true
+		case "--install-admin-task":
+			// 提权助手模式：创建/更新「默认管理员方式启动」计划任务并立即触发它启动主程序。
+			sid := ""
+			if i+1 < len(args) {
+				sid = args[i+1]
+			}
+			if err := helper.InstallAndRunAdminTask(sid); err != nil {
+				helper.Logf("安装管理员启动任务失败: %v", err)
+				os.Exit(1)
 			}
 			return true
 		}

@@ -61,6 +61,8 @@ wails3 package                       # bin/window-mouse-flow-amd64-installer.exe
 - `main.go`：Wails 应用入口（Name `WindowMouseFlow`）；先调用 `handleHelperArgs` 处理助手 CLI 模式，再创建主窗口（默认隐藏、关闭按钮只隐藏到托盘）、系统托盘（打开主界面 / 开机自启动 / 退出）与传输弹窗；`app.Quit` 才是真正退出。
 - `kvmservice.go`：`FlowService` 是前后端唯一服务入口，负责：
   - 配置数据库读写与旧 `GoDeskFlow` 数据迁移、开机自启动（Wails `AutostartManager` + HKCU Run 值 `windowmouseflow`）；
+  - 配置 `RunAsAdmin`（默认管理员方式启动）：`SetRunAsAdmin` 持久化。使用**最高权限计划任务**避免每次启动弹 UAC：任务名 `WindowMouseFlowElevated`（`internal/helper/admin_task_windows.go`，当前用户 SID、InteractiveToken、HighestAvailable、无触发器、AllowStartOnDemand），由 `--install-admin-task <sid>` 提权助手调用 `schtasks /Create /XML` 创建并 `schtasks /Run` 启动管理员实例。`main.go` 在 `svc.prepare()` 后若配置为真且 `!helper.IsElevated()`：先 `helper.RunAdminTask()`（普通权限对同用户任务执行 `schtasks /Run`，无 UAC）；失败才 `helper.RunElevatedAndWait("--install-admin-task " + sid)` 通过一次 UAC 重建任务并启动。启动成功时 `svc.stopAll()` + `svc.CloseForRelaunch()` 后退出旧进程；已提权时启动会刷新任务路径。托盘勾选时已提权则直接 `InstallAdminTask`，普通权限则 UAC 一次创建任务并重启；取消勾选尽量 `DeleteAdminTask`；NSIS 安装/卸载会删除该任务。若 ShellExecute 失败或用户取消 UAC 则继续普通权限运行；
+  - 注意：活跃前台窗口若以管理员运行（如提升权限的 Snipaste 置顶图片窗口），Windows UIPI 会让普通权限进程的低级键鼠钩子收不到输入（无切屏日志、光标仍能移动），需开启「默认管理员方式启动」或让该窗口以普通权限运行；`helper.IsElevated()` 使用 `GetCurrentProcessToken().IsElevated()`；
   - 服务端/客户端实例生命周期、启动后无限重试自动连接与断线自动重连（`autoConnectClient` 监听 `Client.Done()`）；
   - 通过 `kvm.Callbacks` 把状态/日志/剪贴板/传输事件转为 Wails 事件（`flow:status`、`flow:log`、`flow:clipboard`、`flow:transfer`、`flow:config`），并驱动传输进度弹窗；
   - 把 `helper.NewProxy(kvm.LocalInjector())` 注入客户端（`cli.SetInputInjector`）；
@@ -75,7 +77,7 @@ wails3 package                       # bin/window-mouse-flow-amd64-installer.exe
 - `input_windows.go`：`WH_MOUSE_LL` / `WH_KEYBOARD_LL` 低级钩子运行在锁定 OS 线程的消息循环；`SetCursorPos` 回中锚点实现相对位移；`Ctrl+Alt+F12` 紧急切回。`inject_windows.go` 定义 `InputInjector` 与默认 SendInput 注入。
 - **按键来源标记不变量**：`extraInfoForwarded = 0x4B564D01` 在被控端钩子 `pasteManager.handleClientKey` 中用于识别“主控端转发的用户输入”；`internal/helper/inject_windows.go` 中有一个同名常量必须保持一致（`TestKeyForwardedMarker` 锁定）。`extraInfoSynthetic = 0x4B564D02` 是程序自己合成的 Ctrl+V。
 - **剪贴板同步是切屏触发的（`clipboard_sync.go`）**：
-  - 切屏边界滞回：`switchEdgeMargin = 24`，进入远端时虚拟光标落在远端屏幕边缘内侧 24px，`leaveRemote` 后本机光标也落在边缘内侧 24px，防止边界抖动导致 enter/leave 来回弹跳（`input_test.go` 覆盖）；
+  - 切屏边界滞回：`switchEdgeMargin = 2`，进入远端时虚拟光标落在远端屏幕边缘内侧 2px，`leaveRemote` 后本机光标也落在边缘内侧 2px（切换后不弹远；`input_test.go` 覆盖）；光标贴在边缘时 `dx == 0`（沿边缘上下滑动）也会触发切屏：左侧条件 `x <= left && dx <= 0`，右侧 `x >= right-1 && dx >= 0`；
   - 两边各自保留独立剪贴板，本地复制不再实时跨屏发送；
   - 服务端 `enterRemote` 调 `handoffClipboardToClient()` 推送本机剪贴板；`leaveRemote` 调 `requestClientClipboard()` 发送 `MsgClipboardRequest`，被控端 `handoffClipboardToServer()` 回传当前剪贴板；
   - 文本直接 `SetText`；图片走 `MsgClipboardImage`（`pushClipboard` → `encodeClipboardImage`，负载 `[format:1][copiedAt:int64 LE 毫秒][data]`），接收端 `ClipboardWatcher.SetImage` 写回剪贴板；文件只调用 `fileHub.Announce(paths, copiedAt)` 发清单；空白/不支持格式直接跳过，不覆盖目标端；远端待粘贴文件清单（`pasteManager.HasPending()`）在切屏时跳过，避免误清空来源端；

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -151,5 +152,37 @@ func TestKeyForwardedMarker(t *testing.T) {
 	// 无法把助手注入的 Ctrl+V 识别为转发的用户输入，跨机文件粘贴会失效。
 	if extraInfoForwarded != 0x4B564D01 {
 		t.Fatalf("extraInfoForwarded = %#x, want 0x4B564D01 (must match internal/kvm)", extraInfoForwarded)
+	}
+}
+
+// TestShellExecuteAvailable 验证 ShellExecuteW 绑定在正确的系统 DLL 上：
+// 若误绑定到 user32.dll，提权重启（runas）时会因找不到导出而 panic 退出。
+func TestShellExecuteAvailable(t *testing.T) {
+	if err := procShellExecuteW.Find(); err != nil {
+		t.Fatalf("ShellExecuteW 不可用: %v", err)
+	}
+}
+
+// TestAdminTaskDefinition 验证计划任务 XML 的关键属性：当前用户 SID、交互令牌、
+// 最高权限、按需启动，以及可执行路径的 XML 转义。
+func TestAdminTaskDefinition(t *testing.T) {
+	if err := procShellExW.Find(); err != nil {
+		t.Fatalf("ShellExecuteExW 不可用: %v", err)
+	}
+	sid, err := CurrentUserSID()
+	if err != nil || sid == "" {
+		t.Fatalf("CurrentUserSID() = %q, %v", sid, err)
+	}
+	x := adminTaskXML(`C:\Program Files\A&B\window-mouse-flow.exe`, `C:\Program Files\A&B`, sid)
+	for _, want := range []string{
+		"<UserId>" + sid + "</UserId>",
+		"<LogonType>InteractiveToken</LogonType>",
+		"<RunLevel>HighestAvailable</RunLevel>",
+		"<AllowStartOnDemand>true</AllowStartOnDemand>",
+		`<Command>C:\Program Files\A&amp;B\window-mouse-flow.exe</Command>`,
+	} {
+		if !strings.Contains(x, want) {
+			t.Fatalf("admin task XML missing %q", want)
+		}
 	}
 }

@@ -494,6 +494,11 @@ func ShowMessage(title, text string) {
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), mbIconInformation|mbTopmost)
 }
 
+// IsElevated 返回当前进程是否以管理员（提升）权限运行。
+func IsElevated() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
 // RelaunchElevated starts the current executable elevated with the given
 // argument string (shows a UAC prompt).
 func RelaunchElevated(args string) error {

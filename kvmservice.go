@@ -17,7 +17,7 @@ import (
 )
 
 // appVersion 是当前程序版本号（与 build/config.yml 中的 version 保持一致）。
-const appVersion = "1.4.1"
+const appVersion = "1.4.2"
 
 const (
 	// configGroup / configKey 是本地配置数据库中的 bucket 与记录名
@@ -42,6 +42,7 @@ type AppConfig struct {
 	ServerAddr  string `json:"serverAddr"`  // 客户端连接的服务端地址
 	AutoStart   bool   `json:"autoStart"`   // 开机自启动（写入当前用户 Run 注册表项）
 	AutoConnect bool   `json:"autoConnect"` // 启动后按上次使用的模式自动监听 / 连接
+	RunAsAdmin  bool   `json:"runAsAdmin"`  // 默认以管理员身份启动（托盘勾选后立即提权重启；解决提升权限前台窗口下低级钩子收不到输入）
 	LastMode    string `json:"lastMode"`    // 上次成功使用的模式: "" | server | client（后端维护）
 }
 
@@ -453,6 +454,46 @@ func (s *FlowService) SetAutoStart(enabled bool) (AppConfig, error) {
 	}
 	s.notifyConfigChanged(next)
 	return next, nil
+}
+
+// SetRunAsAdmin 开启/关闭「默认管理员方式启动」并持久化到本地配置库。
+// 开启后由托盘/启动流程通过 UAC 提权重启程序，使低级键鼠钩子能接收
+// Snipaste 置顶图片等管理员窗口处于前台时的输入。
+func (s *FlowService) SetRunAsAdmin(enabled bool) (AppConfig, error) {
+	s.mu.Lock()
+	cur := s.cfg
+	s.mu.Unlock()
+	if cur.RunAsAdmin == enabled {
+		return cur, nil
+	}
+	next := cur
+	next.RunAsAdmin = enabled
+	if err := s.saveConfig(next); err != nil {
+		return cur, err
+	}
+	s.mu.Lock()
+	s.cfg = next
+	s.mu.Unlock()
+	if enabled {
+		s.addLog("info", "已开启默认管理员方式启动")
+	} else {
+		s.addLog("info", "已关闭默认管理员方式启动（当前进程权限不变，下次启动生效）")
+	}
+	s.notifyConfigChanged(next)
+	return next, nil
+}
+
+// CloseForRelaunch 在提权重启前关闭本地配置数据库，使新进程能立即打开数据库。
+// 不停止权限助手服务，新进程启动后会继续使用同一个服务。
+func (s *FlowService) CloseForRelaunch() {
+	s.mu.Lock()
+	db := s.db
+	s.db = nil
+	s.dbPath = ""
+	s.mu.Unlock()
+	if db != nil {
+		_ = db.Close()
+	}
 }
 
 // GetLogs returns the recent log history (oldest first). The UI loads it on

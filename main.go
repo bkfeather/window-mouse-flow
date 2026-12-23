@@ -2,12 +2,14 @@ package main
 
 import (
 	"embed"
+	"fmt"
 	"log"
 	"os"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
+	"changeme/internal/helper"
 	"changeme/internal/kvm"
 )
 
@@ -55,6 +57,38 @@ func main() {
 
 	// 先加载本地配置数据库，托盘菜单里的「开机自启动」勾选状态与之保持一致。
 	svc.prepare()
+
+	// 默认管理员方式启动：优先通过已创建的最高权限计划任务无 UAC 启动；
+	// 任务不存在/不可用时才通过一次 UAC 提权创建任务并启动。
+	// 用户取消 UAC 或任务创建失败时继续以普通权限运行，不退出程序。
+	if svc.GetConfig().RunAsAdmin && !helper.IsElevated() {
+		started := false
+		if err := helper.RunAdminTask(); err == nil {
+			started = true
+		} else if sid, serr := helper.CurrentUserSID(); serr != nil {
+			svc.addLog("warn", "获取当前用户 SID 失败: %v", serr)
+		} else if code, err := helper.RunElevatedAndWait("--install-admin-task " + sid); err != nil {
+			svc.addLog("warn", "通过管理员任务启动失败: %v", err)
+		} else if code != 0 {
+			svc.addLog("warn", "安装管理员启动任务失败（退出码 %d）", code)
+		} else {
+			started = true
+		}
+		if started {
+			svc.stopAll()
+			svc.CloseForRelaunch()
+			return
+		}
+		svc.addLog("warn", "默认管理员方式启动未成功，已按普通权限继续运行")
+	}
+	// 已以管理员身份运行时刷新计划任务路径/配置，确保后续可从普通权限无 UAC 拉起。
+	if svc.GetConfig().RunAsAdmin && helper.IsElevated() {
+		if sid, err := helper.CurrentUserSID(); err == nil {
+			if err := helper.InstallAdminTask(sid); err != nil {
+				log.Printf("更新管理员启动任务失败: %v", err)
+			}
+		}
+	}
 
 	// 参考 go-app-daemon：主窗口默认隐藏，程序运行后驻留在系统托盘。
 	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
@@ -113,6 +147,58 @@ func main() {
 			application.InvokeSync(func() { autoItem.SetChecked(checked) })
 		}
 	})
+	adminItem := menu.AddCheckbox("默认管理员方式启动", svc.GetConfig().RunAsAdmin)
+	adminItem.OnClick(func(ctx *application.Context) {
+		checked := ctx.IsChecked()
+		if _, err := svc.SetRunAsAdmin(checked); err != nil {
+			log.Printf("设置默认管理员方式启动失败: %v", err)
+			rollback := svc.GetConfig().RunAsAdmin
+			application.InvokeSync(func() { adminItem.SetChecked(rollback) })
+			return
+		}
+		if !checked {
+			// 关闭后尽量清理计划任务；普通权限删不掉时忽略（任务已不再被使用）。
+			go func() {
+				if err := helper.DeleteAdminTask(); err != nil {
+					helper.Logf("删除管理员启动任务: %v", err)
+				}
+			}()
+			return
+		}
+		if helper.IsElevated() {
+			sid, err := helper.CurrentUserSID()
+			if err == nil {
+				err = helper.InstallAdminTask(sid)
+			}
+			if err != nil {
+				log.Printf("创建管理员启动任务失败: %v", err)
+				_, _ = svc.SetRunAsAdmin(false)
+				return
+			}
+			svc.addLog("info", "当前已是管理员权限，已创建管理员启动任务；以后启动无需再确认 UAC")
+			return
+		}
+		// 普通权限勾选：通过一次 UAC 启动提权助手创建计划任务，再由任务拉起管理员实例。
+		// 取消 UAC 或创建失败则回滚配置并保持当前普通权限实例。
+		go func() {
+			sid, err := helper.CurrentUserSID()
+			if err == nil {
+				var code uint32
+				code, err = helper.RunElevatedAndWait("--install-admin-task " + sid)
+				if err == nil && code != 0 {
+					err = fmt.Errorf("提权助手退出码 %d", code)
+				}
+			}
+			if err != nil {
+				log.Printf("创建管理员启动任务失败: %v", err)
+				_, _ = svc.SetRunAsAdmin(false)
+				return
+			}
+			svc.stopAll()
+			svc.CloseForRelaunch()
+			os.Exit(0)
+		}()
+	})
 	menu.AddSeparator()
 	menu.Add("退出").OnClick(func(_ *application.Context) {
 		app.Quit()
@@ -121,7 +207,10 @@ func main() {
 
 	// 在界面里切换「开机自启动」或自动连接保存配置后，同步托盘菜单的勾选状态。
 	svc.setConfigListener(func(cfg AppConfig) {
-		application.InvokeSync(func() { autoItem.SetChecked(cfg.AutoStart) })
+		application.InvokeSync(func() {
+			autoItem.SetChecked(cfg.AutoStart)
+			adminItem.SetChecked(cfg.RunAsAdmin)
+		})
 	})
 
 	// 文件传输进度弹窗：每次跨桌面复制 / 传输文件时自动弹出（默认隐藏）。
