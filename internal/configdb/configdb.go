@@ -1,4 +1,4 @@
-// Package configdb 是 GoDeskFlow 的本地配置数据库。
+// Package configdb 是 WindowMouseFlow 的本地配置数据库。
 //
 // 做法参考 go-voice-master 的本地配置库（third_party/conf-upd 的 bbolt 存储）：
 //   - 数据库文件固定为 <配置根目录>/lconf/conf.mdb，内嵌 bbolt（纯 Go、无外部进程）
@@ -31,9 +31,13 @@ const (
 	// RecordExt 是 bucket 内记录名的后缀（与 conf-upd 的 .mcnf 约定一致）。
 	RecordExt = ".mcnf"
 	// AppDirName 是应用配置根目录名（位于用户配置目录下）。
-	AppDirName = "GoDeskFlow"
+	AppDirName = "WindowMouseFlow"
+	// LegacyAppDirName 是 1.2.0 及以前使用的配置根目录名，仅用于迁移旧配置。
+	LegacyAppDirName = "GoDeskFlow"
+	// LegacyGroup 是旧版配置数据库中的 bucket 名，仅用于迁移。
+	LegacyGroup = "godeskflow"
 	// PathEnv 可通过环境变量指定数据库文件路径（测试 / 便携运行场景）。
-	PathEnv = "GODESKFLOW_DB"
+	PathEnv = "WINDOWMOUSEFLOW_DB"
 )
 
 // ErrClosed 表示数据库已经关闭。
@@ -47,11 +51,21 @@ type DB struct {
 }
 
 // DefaultPath 返回本地配置数据库的默认路径：
-// Windows 下为 %APPDATA%\GoDeskFlow\lconf\conf.mdb。
+// Windows 下为 %APPDATA%\WindowMouseFlow\lconf\conf.mdb。
 func DefaultPath() (string, error) {
 	if env := strings.TrimSpace(os.Getenv(PathEnv)); env != "" {
 		return env, nil
 	}
+	return defaultPathFor(AppDirName)
+}
+
+// DefaultLegacyPath 返回 1.2.0 及以前版本的默认数据库路径
+// （%APPDATA%\GoDeskFlow\lconf\conf.mdb），仅用于迁移旧配置。
+func DefaultLegacyPath() (string, error) {
+	return defaultPathFor(LegacyAppDirName)
+}
+
+func defaultPathFor(appDir string) (string, error) {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		// 退回到可执行文件所在目录（便携运行场景）。
@@ -64,7 +78,17 @@ func DefaultPath() (string, error) {
 		}
 		dir = filepath.Dir(exe)
 	}
-	return filepath.Join(dir, AppDirName, DirName, DBFileName), nil
+	return filepath.Join(dir, appDir, DirName, DBFileName), nil
+}
+
+// OpenReadOnly 以只读方式打开已有的数据库文件（用于读取旧版本配置），
+// 不会创建文件；数据库被其它进程占用时最多等待 300 毫秒。
+func OpenReadOnly(path string) (*DB, error) {
+	bdb, err := bolt.Open(path, 0o644, &bolt.Options{ReadOnly: true, Timeout: 300 * time.Millisecond})
+	if err != nil {
+		return nil, fmt.Errorf("只读打开配置数据库 %s 失败: %w", path, err)
+	}
+	return &DB{db: bdb, path: path}, nil
 }
 
 // Open 打开（必要时创建）配置数据库。path 所在目录不存在时自动创建。

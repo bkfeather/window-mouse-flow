@@ -5,12 +5,12 @@ version: '3'
 
 # This information is used to generate the build assets.
 info:
-  companyName: "GoDeskFlow" # The name of the company
-  productName: "GoDeskFlow" # The name of the application
-  productIdentifier: "com.godeskflow.app" # The unique product identifier
-  description: "DeskFlow 风格的键鼠共享、剪贴板同步与文件互传工具" # The application description
-  copyright: "(c) 2026, GoDeskFlow" # Copyright text
-  comments: "GoDeskFlow - keyboard/mouse sharing, clipboard sync and file copy" # Comments
+  companyName: "WindowMouseFlow" # The name of the company
+  productName: "WindowMouseFlow" # The name of the application
+  productIdentifier: "com.windowmouseflow.app" # The unique product identifier
+  description: "WindowMouseFlow - 键鼠共享、剪贴板同步与文件互传工具" # The application description
+  copyright: "(c) 2026, WindowMouseFlow" # Copyright text
+  comments: "WindowMouseFlow - keyboard/mouse sharing, clipboard sync and file copy" # Comments
   version: "1.2.0" # The application version
   # cfBundleIconName: "appicon" # The macOS icon name in Assets.car icon bundles (optional)
   #                               # Should match the name of your .icon file without the extension

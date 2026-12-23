@@ -90,11 +90,20 @@ Section
 
     !insertmacro wails.webview2runtime
 
-    ; Stop and remove an existing permission helper service before replacing files
-    ; (its SYSTEM workers run from $INSTDIR\${PRODUCT_EXECUTABLE} and would lock the exe).
-    ; Only touch the service when it is already registered, so a first-time install
+    ; Stop and remove existing permission helper services before replacing files
+    ; (their SYSTEM workers run from $INSTDIR\${PRODUCT_EXECUTABLE} and would lock the exe).
+    ; Also removes the legacy GoDeskFlowHelper service from versions <= 1.2.0.
+    ; Only touch a service when it is already registered, so a first-time install
     ; does not log "sc stop/delete: error 1060" in the installer details.
     !if "${WAILS_INSTALL_SCOPE}" != "user"
+        ClearErrors
+        ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\WindowMouseFlowHelper" "ImagePath"
+        ${If} $0 != ""
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" stop WindowMouseFlowHelper'
+            Sleep 1000
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WindowMouseFlowHelper'
+            Sleep 400
+        ${EndIf}
         ClearErrors
         ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\GoDeskFlowHelper" "ImagePath"
         ${If} $0 != ""
@@ -114,7 +123,7 @@ Section
     ; controlled client (requires the admin token of a machine-scope install).
     !if "${WAILS_INSTALL_SCOPE}" != "user"
         nsExec::ExecToLog '"$INSTDIR\${PRODUCT_EXECUTABLE}" --install-helper-silent'
-        DetailPrint "Permission helper service installed (GoDeskFlowHelper)"
+        DetailPrint "Permission helper service installed (WindowMouseFlowHelper)"
     !endif
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
@@ -122,8 +131,11 @@ Section
 
     ; Autostart on login: write the current user's Run key (same location and
     ; value name as the in-app "Auto start" toggle, so the app can turn it off).
+    ; The value name matches the Wails autostart slug of the app name
+    ; "WindowMouseFlow"; the legacy "godeskflow" value is removed on upgrade.
     SetRegView 64
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "godeskflow" "$\"$INSTDIR\${PRODUCT_EXECUTABLE}$\""
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "windowmouseflow" "$\"$INSTDIR\${PRODUCT_EXECUTABLE}$\""
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "godeskflow"
     DetailPrint "Autostart enabled: $INSTDIR\${PRODUCT_EXECUTABLE}"
 
     !insertmacro wails.associateFiles
@@ -135,8 +147,15 @@ SectionEnd
 Section "uninstall"
     !insertmacro wails.setShellContext
 
-    ; Stop and remove the permission helper service (only if it is registered).
+    ; Stop and remove the permission helper services (only if registered).
     !if "${WAILS_INSTALL_SCOPE}" != "user"
+        ClearErrors
+        ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\WindowMouseFlowHelper" "ImagePath"
+        ${If} $0 != ""
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" stop WindowMouseFlowHelper'
+            Sleep 1000
+            nsExec::ExecToLog '"$SYSDIR\sc.exe" delete WindowMouseFlowHelper'
+        ${EndIf}
         ClearErrors
         ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\GoDeskFlowHelper" "ImagePath"
         ${If} $0 != ""
@@ -153,12 +172,14 @@ Section "uninstall"
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
 
-    ; Remove the autostart entry (only if it still points at this installation).
+    ; Remove the autostart entry (only if it still points at this installation),
+    ; plus the legacy value name used by GoDeskFlow <= 1.2.0.
     SetRegView 64
-    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "godeskflow"
+    ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "windowmouseflow"
     ${If} $0 == "$\"$INSTDIR\${PRODUCT_EXECUTABLE}$\""
-        DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "godeskflow"
+        DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "windowmouseflow"
     ${EndIf}
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "godeskflow"
 
     !insertmacro wails.unassociateFiles
     !insertmacro wails.unassociateCustomProtocols

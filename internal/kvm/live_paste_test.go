@@ -51,7 +51,7 @@ func TestLiveExplorerFolderLookup(t *testing.T) {
 
 func openLiveExplorer(t *testing.T) (string, uintptr) {
 	t.Helper()
-	name := fmt.Sprintf("godeskflow-explorer-%d", time.Now().UnixNano())
+	name := fmt.Sprintf("windowmouseflow-explorer-%d", time.Now().UnixNano())
 	dir := filepath.Join(os.TempDir(), name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)

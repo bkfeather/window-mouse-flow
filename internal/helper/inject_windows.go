@@ -54,7 +54,7 @@ const (
 
 	// SecurePipeName is the named pipe to the worker process that lives on the
 	// Winlogon secure desktop (used while the UAC prompt / lock screen is active).
-	SecurePipeName = `\\.\pipe\godeskflow-helper-secure`
+	SecurePipeName = `\\.\pipe\windowmouseflow-helper-secure`
 )
 
 type mouseInput struct {

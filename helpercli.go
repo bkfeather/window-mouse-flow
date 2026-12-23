@@ -37,9 +37,9 @@ func handleHelperArgs(args []string) bool {
 			return true
 		case "--install-helper":
 			if err := helper.InstallService(); err != nil {
-				helper.ShowMessage("GoDeskFlow 权限助手", "安装失败："+err.Error())
+				helper.ShowMessage("WindowMouseFlow 权限助手", "安装失败："+err.Error())
 			} else {
-				helper.ShowMessage("GoDeskFlow 权限助手", "权限助手已安装并启动。被控端现在可以控制 UAC 权限弹窗和管理员窗口。")
+				helper.ShowMessage("WindowMouseFlow 权限助手", "权限助手已安装并启动。被控端现在可以控制 UAC 权限弹窗和管理员窗口。")
 			}
 			return true
 		case "--install-helper-silent":
@@ -50,9 +50,9 @@ func handleHelperArgs(args []string) bool {
 			return true
 		case "--uninstall-helper":
 			if err := helper.UninstallService(); err != nil {
-				helper.ShowMessage("GoDeskFlow 权限助手", "卸载失败："+err.Error())
+				helper.ShowMessage("WindowMouseFlow 权限助手", "卸载失败："+err.Error())
 			} else {
-				helper.ShowMessage("GoDeskFlow 权限助手", "权限助手服务已卸载。")
+				helper.ShowMessage("WindowMouseFlow 权限助手", "权限助手服务已卸载。")
 			}
 			return true
 		}

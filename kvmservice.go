@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ const appVersion = "1.2.0"
 const (
 	// configGroup / configKey 是本地配置数据库中的 bucket 与记录名
 	// （记录实际名为 app-config.mcnf，见 internal/configdb）。
-	configGroup = "godeskflow"
+	configGroup = "windowmouseflow"
 	configKey   = "app-config"
 
 	maxLogHistory = 200
@@ -33,7 +34,7 @@ const (
 )
 
 // AppConfig is the persistent local configuration stored in the bbolt database
-// (%APPDATA%\GoDeskFlow\lconf\conf.mdb) and edited from the UI.
+// (%APPDATA%\WindowMouseFlow\lconf\conf.mdb) and edited from the UI.
 type AppConfig struct {
 	Name        string `json:"name"`        // 本机显示名称
 	Port        int    `json:"port"`        // 服务端监听端口
@@ -284,6 +285,8 @@ func (s *FlowService) initConfigStore() {
 			s.addLog("warn", "读取本地配置失败，使用默认配置: %v", err)
 		} else if found {
 			s.addLog("info", "已从本地配置数据库加载配置")
+		} else if s.importLegacyConfig(db, &cfg) {
+			s.addLog("info", "已从旧版配置数据库导入配置")
 		}
 	}
 	if autoErr == nil && actualAuto {
@@ -295,6 +298,33 @@ func (s *FlowService) initConfigStore() {
 	s.mu.Lock()
 	s.cfg = cfg
 	s.mu.Unlock()
+}
+
+// importLegacyConfig 尝试从 1.2.0 及以前版本的配置数据库
+// （%APPDATA%\GoDeskFlow\lconf\conf.mdb，bucket = godeskflow）导入配置。
+func (s *FlowService) importLegacyConfig(db *configdb.DB, cfg *AppConfig) bool {
+	oldPath, err := configdb.DefaultLegacyPath()
+	if err != nil || oldPath == "" {
+		return false
+	}
+	if _, statErr := os.Stat(oldPath); statErr != nil {
+		return false
+	}
+	oldDB, err := configdb.OpenReadOnly(oldPath)
+	if err != nil {
+		return false
+	}
+	defer oldDB.Close()
+	var old AppConfig
+	found, err := oldDB.GetJSON(configdb.LegacyGroup, configKey, &old)
+	if err != nil || !found {
+		return false
+	}
+	if err := db.SaveJSON(configGroup, configKey, old); err != nil {
+		return false
+	}
+	*cfg = old
+	return true
 }
 
 // saveConfig writes cfg into the local database.
@@ -383,7 +413,7 @@ func (s *FlowService) SaveConfig(cfg AppConfig) (AppConfig, error) {
 	return cfg, nil
 }
 
-// SetAutoStart enables or disables launching GoDeskFlow at user login and
+// SetAutoStart enables or disables launching WindowMouseFlow at user login and
 // persists the setting. Used by the tray menu checkbox.
 func (s *FlowService) SetAutoStart(enabled bool) (AppConfig, error) {
 	s.mu.Lock()

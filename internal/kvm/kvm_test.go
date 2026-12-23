@@ -476,11 +476,11 @@ func TestClipboardTextRoundTrip(t *testing.T) {
 	w := StartClipboardWatcher(func(c clipboardContent) { changes <- c })
 	defer w.Stop()
 
-	if err := w.SetText("GoDeskFlow 剪贴板测试 ✓"); err != nil {
+	if err := w.SetText("WindowMouseFlow 剪贴板测试 ✓"); err != nil {
 		t.Fatalf("SetText: %v", err)
 	}
 	got := rawClipboardSnapshot(t)
-	if got.Text != "GoDeskFlow 剪贴板测试 ✓" {
+	if got.Text != "WindowMouseFlow 剪贴板测试 ✓" {
 		t.Fatalf("clipboard text = %q", got.Text)
 	}
 	select {

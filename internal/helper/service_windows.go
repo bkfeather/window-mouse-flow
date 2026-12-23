@@ -306,13 +306,17 @@ func InstallService() error {
 	}
 	defer m.Disconnect()
 
-	if err := stopAndDeleteService(m); err != nil {
+	// 清理旧服务：包括 1.2.1 之前的服务名 GoDeskFlowHelper。
+	if err := stopAndDeleteService(m, LegacyServiceName); err != nil {
+		logf("删除旧服务 %s 失败: %v", LegacyServiceName, err)
+	}
+	if err := stopAndDeleteService(m, ServiceName); err != nil {
 		logf("删除旧服务失败: %v", err)
 	}
 
 	cfg := mgr.Config{
-		DisplayName: "GoDeskFlow 权限助手",
-		Description: "GoDeskFlow 权限助手：在被控端 UAC 安全桌面与管理员窗口注入键鼠输入",
+		DisplayName: "WindowMouseFlow 权限助手",
+		Description: "WindowMouseFlow 权限助手：在被控端 UAC 安全桌面与管理员窗口注入键鼠输入",
 		StartType:   mgr.StartAutomatic,
 		ServiceType: windows.SERVICE_WIN32_OWN_PROCESS,
 	}
@@ -336,11 +340,16 @@ func UninstallService() error {
 		return fmt.Errorf("连接服务管理器失败（需要管理员权限）: %w", err)
 	}
 	defer m.Disconnect()
-	return stopAndDeleteService(m)
+	err1 := stopAndDeleteService(m, ServiceName)
+	err2 := stopAndDeleteService(m, LegacyServiceName)
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }
 
-func stopAndDeleteService(m *mgr.Mgr) error {
-	s, err := m.OpenService(ServiceName)
+func stopAndDeleteService(m *mgr.Mgr, name string) error {
+	s, err := m.OpenService(name)
 	if err != nil {
 		return nil // 未安装
 	}
@@ -357,7 +366,7 @@ func stopAndDeleteService(m *mgr.Mgr) error {
 		}
 	}
 	if err := s.Delete(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
-		return fmt.Errorf("删除服务失败: %w", err)
+		return fmt.Errorf("删除服务 %s 失败: %w", name, err)
 	}
 	return nil
 }

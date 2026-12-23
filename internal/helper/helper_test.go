@@ -70,7 +70,7 @@ func (r *recordingFallback) count() int {
 }
 
 func TestProxyFallbackWithoutHelper(t *testing.T) {
-	pipe := fmt.Sprintf(`\\.\pipe\godeskflow-helper-missing-%d`, os.Getpid())
+	pipe := fmt.Sprintf(`\\.\pipe\windowmouseflow-helper-missing-%d`, os.Getpid())
 	fb := &recordingFallback{}
 	p := newProxyForPipe(pipe, fb)
 
@@ -91,7 +91,7 @@ func TestProxyFallbackWithoutHelper(t *testing.T) {
 }
 
 func TestProxyDeliversToPipe(t *testing.T) {
-	pipe := fmt.Sprintf(`\\.\pipe\godeskflow-helper-test-%d`, os.Getpid())
+	pipe := fmt.Sprintf(`\\.\pipe\windowmouseflow-helper-test-%d`, os.Getpid())
 	got := make(chan []byte, 64)
 	go servePipe(pipe, func(frame []byte) {
 		cp := append([]byte(nil), frame...)

@@ -137,7 +137,7 @@ func NormalizeAddr(addr string) string {
 // RecvDir is the directory where incoming files are placed before they are
 // published on the clipboard.
 func RecvDir() string {
-	return filepath.Join(os.TempDir(), "GoDeskFlow", "recv")
+	return filepath.Join(os.TempDir(), "WindowMouseFlow", "recv")
 }
 
 // LocalIPs returns non-loopback IPv4 addresses of this machine.

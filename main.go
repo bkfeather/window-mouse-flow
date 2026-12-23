@@ -40,8 +40,8 @@ func main() {
 	svc := NewFlowService()
 
 	app := application.New(application.Options{
-		Name:        "GoDeskFlow",
-		Description: "DeskFlow 风格的键鼠共享、剪贴板同步与文件互传工具",
+		Name:        "WindowMouseFlow",
+		Description: "键鼠共享、剪贴板同步与文件互传工具",
 		Services: []application.Service{
 			application.NewService(svc),
 		},
@@ -58,7 +58,7 @@ func main() {
 
 	// 参考 go-app-daemon：主窗口默认隐藏，程序运行后驻留在系统托盘。
 	win := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Title:            "GoDeskFlow · 键鼠 / 剪贴板 / 文件共享",
+		Title:            "WindowMouseFlow · 键鼠 / 剪贴板 / 文件共享",
 		Width:            1120,
 		Height:           720,
 		MinWidth:         900,
@@ -91,7 +91,7 @@ func main() {
 	// 系统托盘：左键点击显示/隐藏主界面，右键弹出菜单。
 	tray := app.SystemTray.New()
 	tray.SetIcon(trayIcon)
-	tray.SetTooltip("GoDeskFlow · 键鼠 / 剪贴板 / 文件共享")
+	tray.SetTooltip("WindowMouseFlow · 键鼠 / 剪贴板 / 文件共享")
 	tray.OnClick(func() {
 		if win.IsVisible() && !win.IsMinimised() {
 			win.Hide()

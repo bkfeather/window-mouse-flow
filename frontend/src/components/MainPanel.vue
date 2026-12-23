@@ -410,7 +410,7 @@ onBeforeUnmount(() => {
       <div class="brand">
         <img class="brand-mark" src="/favicon.svg" alt="" />
         <div class="brand-text">
-          <h1>GoDeskFlow</h1>
+          <h1>WindowMouseFlow</h1>
           <p>键鼠跨屏共享 · 剪贴板同步 · 文件复制互传</p>
         </div>
       </div>

@@ -195,7 +195,7 @@ func TestServerSessionClipboardAndFiles(t *testing.T) {
 	}, "server reports connected")
 
 	// --- client -> server clipboard text ---
-	text := "来自被控端的剪贴板 GoDeskFlow ✓"
+	text := "来自被控端的剪贴板 WindowMouseFlow ✓"
 	if err := conn.WriteFrame(MsgClipboardText, []byte(text)); err != nil {
 		t.Fatalf("send clipboard text: %v", err)
 	}

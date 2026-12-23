@@ -1,4 +1,4 @@
-# GoDeskFlow
+# WindowMouseFlow
 
 用 Go + Wails3 编写的 Windows 版 DeskFlow 风格工具：**键鼠跨屏共享（KVM）+ 剪贴板文本同步 + 文件复制互传（粘贴时才传输）**。
 
@@ -14,26 +14,26 @@
   - 紧急切回本机：主控端在被控状态下按 `Ctrl+Alt+F12`
 - **权限助手（UAC 安全桌面 / 管理员窗口可被控）**
   - 背景：普通用户进程的 `SendInput` 受 UIPI 限制无法向管理员窗口注入输入，且 UAC「权限获取」弹窗、锁屏界面运行在独立的 `Winlogon` 安全桌面，跨桌面无法注入
-  - 方案：安装 `GoDeskFlowHelper` Windows 服务（LocalSystem，自动启动）：
+  - 方案：安装 `WindowMouseFlowHelper` Windows 服务（LocalSystem，自动启动）：
     1. 服务通过 `WTSGetActiveConsoleSessionId` 找到当前控制台会话，打开该会话的 `winlogon.exe` 并复制其 SYSTEM 令牌
     2. 服务用 `CreateProcessAsUserW` 以 SYSTEM 身份启动两个 worker 进程（用户会话内）：
        - `--helper-worker`：`lpDesktop = winsta0\default`，负责普通桌面 / 管理员窗口（SYSTEM 完整性级别绕过 UIPI）
        - `--helper-worker-secure`：`lpDesktop = WinSta0\Winlogon`，进程初始线程天生属于安全桌面，专门负责 UAC 弹窗 / 锁屏界面注入
        （不让 Go 线程用 `SetThreadDesktop` 切换桌面：实测在 Go 运行时线程上会返回 `ERROR_BUSY 170`，采用 Deskflow / TigerVNC 同款的「每个桌面一个专属执行体」做法更可靠）
-    3. default worker 监听命名管道 `\\.\pipe\godeskflow-helper`，注入前用 `OpenInputDesktop` / `GetUserObjectInformation` 判断当前输入桌面：是 `Winlogon` 就把帧转发到安全桌面 worker 的管道 `\\.\pipe\godeskflow-helper-secure`，否则本进程 `SendInput`；两个 worker 由服务守护，退出或切换会话自动重启
+    3. default worker 监听命名管道 `\\.\pipe\windowmouseflow-helper`，注入前用 `OpenInputDesktop` / `GetUserObjectInformation` 判断当前输入桌面：是 `Winlogon` 就把帧转发到安全桌面 worker 的管道 `\\.\pipe\windowmouseflow-helper-secure`，否则本进程 `SendInput`；两个 worker 由服务守护，退出或切换会话自动重启
     4. 被控端 GUI 客户端把收到的键鼠事件经命名管道转发给助手注入；助手未安装/不可达时回退为原进程内 `SendInput`（普通窗口仍可控制）
   - machine 范围的 NSIS 安装包会自动安装并启动该服务（升级前先停止删除旧服务），卸载时停止并删除服务；用户态安装或在界面「本机信息 → 权限助手 → 安装/修复」可弹出 UAC 提权安装，也可命令行执行 `window-mouse-flow.exe --install-helper` / `--uninstall-helper`
-  - 界面「权限助手」一栏显示状态（已连接 · 可控制 UAC 弹窗与管理员窗口 / 未连接 · 仅能控制普通窗口）；诊断日志：`%ProgramData%\GoDeskFlow\helper.log`
+  - 界面「权限助手」一栏显示状态（已连接 · 可控制 UAC 弹窗与管理员窗口 / 未连接 · 仅能控制普通窗口）；诊断日志：`%ProgramData%\WindowMouseFlow\helper.log`
 - **剪贴板同步**
   - 复制文本（`CF_UNICODETEXT`）自动同步到对端，双向
   - 通过 `GetClipboardSequenceNumber` 轮询监视剪贴板；程序写入剪贴板时更新序号，避免回环重复发送
   - 对端复制了不同步的格式（如图片）或清空剪贴板时，会通知本端一并清空，避免残留过期内容
 - **本地配置数据库（bbolt，参考 go-voice-master）**
-  - 使用纯 Go 的 bbolt 内嵌库把配置保存到 `%APPDATA%\GoDeskFlow\lconf\conf.mdb`（目录/文件名/结构与 go-voice-master 的 `lconf/conf.mdb` 一致：bucket = group，记录名 = key + `.mcnf`，value = JSON，事务原子落盘）
+  - 使用纯 Go 的 bbolt 内嵌库把配置保存到 `%APPDATA%\WindowMouseFlow\lconf\conf.mdb`（目录/文件名/结构与 go-voice-master 的 `lconf/conf.mdb` 一致：bucket = group，记录名 = key + `.mcnf`，value = JSON，事务原子落盘）
   - 记录内容：本机名称、监听端口、被控端屏幕位置、服务端地址、开机自启动、启动后自动连接、上次成功使用的模式
   - 界面中的配置修改自动保存（防抖 400ms），启动时从数据库恢复；连续复制操作与启动自动连接写入的"上次模式"也落库
 - **开机自启动（安装包 + 程序内开关）**
-  - NSIS 安装包安装时写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `godeskflow` 项，卸载时若仍指向安装目录则删除
+  - NSIS 安装包安装时写入当前用户 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `windowmouseflow` 项，卸载时若仍指向安装目录则删除
   - 程序内「启动设置 → 开机自启动」开关与托盘菜单的「开机自启动」复选框通过 Wails `AutostartManager` 读写同一注册表项；首次运行无数据库记录时以注册表实际状态为准
 - **启动后自动连接**
   - 启动时若勾选了「启动后自动连接」且存在上次成功使用的模式，会自动按上次配置执行：上次是主控端则直接用保存的端口/屏幕位置开始监听；上次是被控端则自动连接保存的服务端地址
@@ -49,7 +49,7 @@
   - 接收端收到清单后只登记为「待粘贴」并清空本机剪贴板，界面显示待粘贴提示
   - 在接收端按 `Ctrl+V` 时才向对端发送 `FilePull` 拉取内容：
     - **资源管理器窗口内**：通过 `Shell.Application` COM 枚举取得当前窗口显示的文件夹，文件分块（64 KiB）**直接写入该文件夹**（不落临时目录，也不覆盖同名文件——重名自动改名为 `名称 (2).扩展名`，与资源管理器一致）
-    - **其他程序内**（邮件附件、聊天窗口等）：先下载到 `%TEMP%\GoDeskFlow\recv\<批次号>\`，再把文件写入剪贴板并向原前台窗口重放 `Ctrl+V` 完成粘贴；若前台窗口已切换则提示手动粘贴
+    - **其他程序内**（邮件附件、聊天窗口等）：先下载到 `%TEMP%\WindowMouseFlow\recv\<批次号>\`，再把文件写入剪贴板并向原前台窗口重放 `Ctrl+V` 完成粘贴；若前台窗口已切换则提示手动粘贴
   - 粘贴触发由低级键盘钩子拦截 `Ctrl+V` 实现：主控端处于跨屏（远程）状态时按下的 `Ctrl+V` 会转发到被控端并在被控端同样触发（注入事件用 `dwExtraInfo` 标记区分「转发的用户输入」与「程序自身合成的粘贴」）
   - 文件清单在任一端剪贴板发生新变化前保持有效，可多次粘贴到不同文件夹；源文件已被删除时对端返回 `FilesAbort`，接收端清理未完成的文件并提示
   - 接收端校验相对路径，拒绝 `..`、绝对路径、盘符等越界路径
@@ -127,7 +127,7 @@ wails3 generate bindings -ts -i ./...   # 修改公开服务方法后重新生�
 
 会话级测试通过替换钩子、输入注入与资源管理器文件夹查询函数桩，不会在测试期间安装真实键盘鼠标钩子或注入输入。
 
-可用 `GODESKFLOW_DB` 环境变量覆盖本地配置数据库路径（默认 `%APPDATA%\GoDeskFlow\lconf\conf.mdb`），便于测试或同一台机器并行运行多个实例。
+可用 `WINDOWMOUSEFLOW_DB` 环境变量覆盖本地配置数据库路径（默认 `%APPDATA%\WindowMouseFlow\lconf\conf.mdb`），便于测试或同一台机器并行运行多个实例。
 
 可选的实机联调测试（会短暂弹出并关闭一个资源管理器窗口、安装真实键盘钩子并注入一次 Ctrl+V）：
 
@@ -150,5 +150,5 @@ KVM_LIVE_EXPLORER_TEST=1 go test ./internal/kvm/ -run TestLive -v -count=1
 - 权限助手服务的命名管道允许本机已认证用户连接（同用户进程可借此向安全桌面注入输入，属此类 SYSTEM 助手方案的固有限制；管道已拒绝远程客户端）
 - 用户态（`INSTALL_SCOPE=user`）安装包不会注册服务，需要管理员权限时可在界面里点「安装/修复」提权安装
 - 开机自启动写入的是当前用户（HKCU）启动项：默认的 machine 范围安装包在管理员账户下安装时，该项属于执行安装的账户
-- 配置数据库位于 `%APPDATA%\GoDeskFlow\lconf\conf.mdb`（每用户一份）；bbolt 有文件锁，同时运行两个实例时后启动的实例无法打开数据库（仍可正常使用，但配置不会持久化）
+- 配置数据库位于 `%APPDATA%\WindowMouseFlow\lconf\conf.mdb`（每用户一份）；bbolt 有文件锁，同时运行两个实例时后启动的实例无法打开数据库（仍可正常使用，但配置不会持久化）
 - `go vet` 会对 Win32 `uintptr → unsafe.Pointer` 的标准系统调用转换给出 4 条 `possible misuse of unsafe.Pointer` 提示，属预期用法

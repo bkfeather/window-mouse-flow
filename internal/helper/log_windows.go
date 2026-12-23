@@ -12,13 +12,13 @@ import (
 
 var logMu sync.Mutex
 
-// logf appends a diagnostic line to %ProgramData%\GoDeskFlow\helper.log.
+// logf appends a diagnostic line to %ProgramData%\WindowMouseFlow\helper.log.
 // The service and the worker run without a console, so this file is the only
 // way to diagnose helper problems.
 func logf(format string, args ...any) {
-	dir := filepath.Join(os.Getenv("ProgramData"), "GoDeskFlow")
+	dir := filepath.Join(os.Getenv("ProgramData"), "WindowMouseFlow")
 	if os.Getenv("ProgramData") == "" {
-		dir = filepath.Join(os.TempDir(), "GoDeskFlow")
+		dir = filepath.Join(os.TempDir(), "WindowMouseFlow")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return
