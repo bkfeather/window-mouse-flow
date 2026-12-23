@@ -215,14 +215,21 @@ func (w *ClipboardWatcher) SetText(text string) error {
 }
 
 // SetImage replaces the clipboard with an image (PNG / CF_DIB / CF_DIBV5).
-// The change is not reported to onChange.
+// The change is not reported to onChange. PNG is decoded to CF_DIB before the
+// clipboard is opened, so the clipboard is not held open during CPU work.
 func (w *ClipboardWatcher) SetImage(img clipboardImage) error {
+	var dib []byte
+	if img.Format == "png" {
+		if d, err := pngToDIB(img.Data); err == nil {
+			dib = d
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if err := openClipboard(); err != nil {
 		return err
 	}
-	err := setClipboardImageLocked(img)
+	err := setClipboardImagePreparedLocked(img, dib)
 	closeClipboard()
 	if err != nil {
 		return err
@@ -282,19 +289,34 @@ func readClipboardLocked() (clipboardContent, error) {
 }
 
 var (
-	pngFormatOnce sync.Once
-	pngFormat     uintptr
+	pngFormatOnce     sync.Once
+	pngFormat         uintptr
+	mimePNGFormatOnce sync.Once
+	mimePNGFormat     uintptr
 )
 
 // pngClipboardFormat returns the registered "PNG" clipboard format id used by
-// Snipaste, browsers and other screenshot / image tools.
+// Snipaste and other screenshot / image tools.
 func pngClipboardFormat() uintptr {
 	pngFormatOnce.Do(func() {
-		name, _ := syscall.UTF16PtrFromString("PNG")
-		r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(name)))
-		pngFormat = r
+		pngFormat = registerClipboardFormat("PNG")
 	})
 	return pngFormat
+}
+
+// mimePNGClipboardFormat returns the registered "image/png" format id used by
+// Chromium-based apps (WeCom, browsers) to expose raw PNG clipboard images.
+func mimePNGClipboardFormat() uintptr {
+	mimePNGFormatOnce.Do(func() {
+		mimePNGFormat = registerClipboardFormat("image/png")
+	})
+	return mimePNGFormat
+}
+
+func registerClipboardFormat(name string) uintptr {
+	p, _ := syscall.UTF16PtrFromString(name)
+	r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(p)))
+	return r
 }
 
 func isPNGData(b []byte) bool {
@@ -341,7 +363,10 @@ func readClipboardImageLocked() (*clipboardImage, bool) {
 		// File lists win over image formats (Explorer also offers thumbnails).
 		return nil, false
 	}
-	if f := pngClipboardFormat(); f != 0 {
+	for _, f := range []uintptr{mimePNGClipboardFormat(), pngClipboardFormat()} {
+		if f == 0 {
+			continue
+		}
 		if ok, _, _ := procIsClipboardFormatAvailable.Call(f); ok != 0 {
 			if data, ok := clipboardFormatBytesLocked(f); ok && isPNGData(data) {
 				return &clipboardImage{Format: "png", Data: data}, true
@@ -551,6 +576,18 @@ func pngToDIB(pngData []byte) ([]byte, error) {
 // setClipboardImageLocked replaces the clipboard with an image. The clipboard
 // must be open.
 func setClipboardImageLocked(img clipboardImage) error {
+	var dib []byte
+	if img.Format == "png" {
+		if d, err := pngToDIB(img.Data); err == nil {
+			dib = d
+		}
+	}
+	return setClipboardImagePreparedLocked(img, dib)
+}
+
+// setClipboardImagePreparedLocked writes an image whose PNG->DIB conversion
+// (dib) was already prepared. The clipboard must be open.
+func setClipboardImagePreparedLocked(img clipboardImage, dib []byte) error {
 	if len(img.Data) == 0 {
 		return errors.New("empty image")
 	}
@@ -558,12 +595,16 @@ func setClipboardImageLocked(img clipboardImage) error {
 	case "png":
 		procEmptyClipboard.Call()
 		wrote := false
-		if f := pngClipboardFormat(); f != 0 {
+		// 同时写入旧式 "PNG" 与 MIME 风格 "image/png"，兼容 Snipaste、企微、浏览器等。
+		for _, f := range []uintptr{pngClipboardFormat(), mimePNGClipboardFormat()} {
+			if f == 0 {
+				continue
+			}
 			if err := setClipboardBytesLocked(f, img.Data); err == nil {
 				wrote = true
 			}
 		}
-		if dib, err := pngToDIB(img.Data); err == nil && len(dib) > 0 {
+		if len(dib) > 0 {
 			if err := setClipboardBytesLocked(cfDIB, dib); err == nil {
 				wrote = true
 			}

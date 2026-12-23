@@ -36,7 +36,7 @@ func TestClipWorkerSerializesAndCoalesces(t *testing.T) {
 			<-releaseFirst
 		}
 		atomic.AddInt32(&active, -1)
-	})
+	}, func(fn func()) { fn() })
 	defer w.close()
 
 	w.submit(clipTaskPushToClient)

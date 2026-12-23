@@ -151,7 +151,7 @@ func (c *Client) Connect() error {
 	// Clipboard sync + lazy file transfer.
 	cs.clip = StartClipboardWatcher(cs.onLocalClipboard)
 	cs.paste = newPasteManager(conn, c.cb, cs.clip, cs.hub, cs.recv)
-	cs.clipWorker = newClipWorker(cs.runClipTask)
+	cs.clipWorker = newClipWorker(cs.runClipTask, func(fn func()) { fn() })
 	// Keyboard hook that turns Ctrl+V with a pending file offer into a pull.
 	if hooks, herr := startInputHooksFn(InputHandler{OnKey: cs.paste.handleClientKey}); herr != nil {
 		c.cb.log("error", "安装粘贴拦截钩子失败，Ctrl+V 触发文件传输不可用: %v", herr)
@@ -296,48 +296,56 @@ func (cs *clientSession) readLoop() {
 				inj.Key(vk, scan, ext, up)
 			}
 		case MsgClipboardText:
-			text, copiedAt := decodeClipboardText(payload)
-			if copiedAt.IsZero() {
-				copiedAt = time.Now()
-			}
-			cs.paste.ClearPending(true)
-			cs.hub.ClearOffers()
-			if err := cs.clip.SetText(text); err != nil {
-				c.cb.log("warn", "写入剪贴板失败: %v", err)
-			}
-			fp := clipboardFingerprint(clipboardContent{Text: text})
-			cs.clipState.setOwn(fp, copiedAt)
-			cs.clipState.setPeer(fp, copiedAt)
-			c.cb.clipboard(clipboardSummaryAt("recv", clipboardContent{Text: text}, copiedAt))
+			payloadCopy := payload
+			cs.submitClipApply(func() {
+				text, copiedAt := decodeClipboardText(payloadCopy)
+				if copiedAt.IsZero() {
+					copiedAt = time.Now()
+				}
+				cs.paste.ClearPending(true)
+				cs.hub.ClearOffers()
+				if err := cs.clip.SetText(text); err != nil {
+					c.cb.log("warn", "写入剪贴板失败: %v", err)
+				}
+				fp := clipboardFingerprint(clipboardContent{Text: text})
+				cs.clipState.setOwn(fp, copiedAt)
+				cs.clipState.setPeer(fp, copiedAt)
+				c.cb.clipboard(clipboardSummaryAt("recv", clipboardContent{Text: text}, copiedAt))
+			})
 		case MsgClipboardClear:
-			cs.paste.ClearPending(true)
-			cs.hub.ClearOffers()
-			if err := cs.clip.Clear(); err != nil {
-				c.cb.log("warn", "清空剪贴板失败: %v", err)
-			}
-			cs.clipState.setOwn("", time.Now())
-			cs.clipState.setPeer("", time.Now())
+			cs.submitClipApply(func() {
+				cs.paste.ClearPending(true)
+				cs.hub.ClearOffers()
+				if err := cs.clip.Clear(); err != nil {
+					c.cb.log("warn", "清空剪贴板失败: %v", err)
+				}
+				cs.clipState.setOwn("", time.Now())
+				cs.clipState.setPeer("", time.Now())
+			})
 		case MsgClipboardImage:
-			img, copiedAt, derr := decodeClipboardImage(payload)
-			if derr != nil {
-				c.cb.log("warn", "解析剪贴板图片失败: %v", derr)
-				continue
-			}
-			if copiedAt.IsZero() {
-				copiedAt = time.Now()
-			}
-			cs.paste.ClearPending(true)
-			cs.hub.ClearOffers()
-			if err := cs.clip.SetImage(img); err != nil {
-				c.cb.log("warn", "写入剪贴板图片失败: %v", err)
-			}
-			fp := clipboardFingerprint(clipboardContent{Image: &img})
-			cs.clipState.setOwn(fp, copiedAt)
-			cs.clipState.setPeer(fp, copiedAt)
-			c.cb.clipboard(clipboardSummaryAt("recv", clipboardContent{Image: &img}, copiedAt))
+			payloadCopy := payload
+			cs.submitClipApply(func() {
+				img, copiedAt, derr := decodeClipboardImage(payloadCopy)
+				if derr != nil {
+					c.cb.log("warn", "解析剪贴板图片失败: %v", derr)
+					return
+				}
+				if copiedAt.IsZero() {
+					copiedAt = time.Now()
+				}
+				cs.paste.ClearPending(true)
+				cs.hub.ClearOffers()
+				if err := cs.clip.SetImage(img); err != nil {
+					c.cb.log("warn", "写入剪贴板图片失败: %v", err)
+				}
+				fp := clipboardFingerprint(clipboardContent{Image: &img})
+				cs.clipState.setOwn(fp, copiedAt)
+				cs.clipState.setPeer(fp, copiedAt)
+				c.cb.clipboard(clipboardSummaryAt("recv", clipboardContent{Image: &img}, copiedAt))
+			})
 		case MsgClipboardRequest:
 			// The cursor is leaving the client screen: queue the clipboard
-			// handoff on the serial worker.
+			// handoff on the serial worker (after any pending clipboard applies).
 			cs.submitClip(clipTaskRespondServer)
 		case MsgFilesOffer:
 			var offer FilesOffer
@@ -345,13 +353,15 @@ func (cs *clientSession) readLoop() {
 				c.cb.log("warn", "解析文件清单失败: %v", err)
 				continue
 			}
-			cs.paste.OnOffer(offer)
-			at := timeFromMillis(offer.CopiedAt)
-			if at.IsZero() {
-				at = time.Now()
-			}
-			cs.clipState.setOwn("", at)
-			cs.clipState.setPeer(filesOfferFingerprint(offer), at)
+			cs.submitClipApply(func() {
+				cs.paste.OnOffer(offer)
+				at := timeFromMillis(offer.CopiedAt)
+				if at.IsZero() {
+					at = time.Now()
+				}
+				cs.clipState.setOwn("", at)
+				cs.clipState.setPeer(filesOfferFingerprint(offer), at)
+			})
 		case MsgFileStart, MsgFileData, MsgFileEnd, MsgFilesDone, MsgFilesAbort:
 			cs.recv.Handle(typ, payload)
 		case MsgFilePull:

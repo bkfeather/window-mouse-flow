@@ -160,49 +160,74 @@ const (
 // clipboard at that moment and copies it to the current screen. Even rapid
 // back-and-forth switching never runs two clipboard operations concurrently and
 // never queues stale work.
-type clipWorker struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	pending bool
-	task    clipTask
-	closed  bool
-	done    chan struct{}
+type clipJob struct {
+	task clipTask
+	fn   func() // 非 nil 表示收到的剪贴板帧应用任务（FIFO，不合并）
 }
 
-func newClipWorker(run func(clipTask)) *clipWorker {
-	w := &clipWorker{done: make(chan struct{})}
+type clipWorker struct {
+	mu        sync.Mutex
+	cond      *sync.Cond
+	queue     []clipJob
+	closed    bool
+	done      chan struct{}
+	runSwitch func(clipTask)
+	runApply  func(func())
+}
+
+func newClipWorker(runSwitch func(clipTask), runApply func(func())) *clipWorker {
+	w := &clipWorker{done: make(chan struct{}), runSwitch: runSwitch, runApply: runApply}
 	w.cond = sync.NewCond(&w.mu)
-	go w.loop(run)
+	go w.loop()
 	return w
 }
 
 // submit requests a handoff operation. If the worker is busy, the request stays
-// pending and a newer switch direction replaces an older pending one.
+// pending and a newer switch direction replaces an older pending one (only
+// when the last queued job is also a switch task, preserving FIFO with apply
+// jobs).
 func (w *clipWorker) submit(task clipTask) {
 	w.mu.Lock()
 	if !w.closed {
-		w.pending = true
-		w.task = task
+		if n := len(w.queue); n > 0 && w.queue[n-1].fn == nil {
+			w.queue[n-1].task = task
+		} else {
+			w.queue = append(w.queue, clipJob{task: task})
+		}
 	}
 	w.mu.Unlock()
 	w.cond.Signal()
 }
 
-func (w *clipWorker) loop(run func(clipTask)) {
+// submitApply queues a clipboard frame application job in FIFO order.
+func (w *clipWorker) submitApply(fn func()) {
+	w.mu.Lock()
+	if !w.closed {
+		w.queue = append(w.queue, clipJob{fn: fn})
+	}
+	w.mu.Unlock()
+	w.cond.Signal()
+}
+
+func (w *clipWorker) loop() {
 	defer close(w.done)
 	for {
 		w.mu.Lock()
-		for !w.closed && !w.pending {
+		for !w.closed && len(w.queue) == 0 {
 			w.cond.Wait()
 		}
 		if w.closed {
 			w.mu.Unlock()
 			return
 		}
-		task := w.task
-		w.pending = false
+		job := w.queue[0]
+		w.queue = w.queue[1:]
 		w.mu.Unlock()
-		run(task)
+		if job.fn != nil {
+			w.runApply(job.fn)
+		} else {
+			w.runSwitch(job.task)
+		}
 	}
 }
 
@@ -215,7 +240,7 @@ func (w *clipWorker) close() {
 		return
 	}
 	w.closed = true
-	w.pending = false
+	w.queue = nil
 	w.mu.Unlock()
 	w.cond.Signal()
 	<-w.done
@@ -227,6 +252,14 @@ func (w *clipWorker) close() {
 func (s *serverSession) submitClip(task clipTask) {
 	if s.clipWorker != nil {
 		s.clipWorker.submit(task)
+	}
+}
+
+func (s *serverSession) submitClipApply(fn func()) {
+	if s.clipWorker != nil {
+		s.clipWorker.submitApply(fn)
+	} else {
+		fn()
 	}
 }
 
@@ -242,6 +275,14 @@ func (s *serverSession) runClipTask(task clipTask) {
 func (cs *clientSession) submitClip(task clipTask) {
 	if cs.clipWorker != nil {
 		cs.clipWorker.submit(task)
+	}
+}
+
+func (cs *clientSession) submitClipApply(fn func()) {
+	if cs.clipWorker != nil {
+		cs.clipWorker.submitApply(fn)
+	} else {
+		fn()
 	}
 }
 

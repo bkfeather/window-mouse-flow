@@ -253,7 +253,7 @@ func (s *serverSession) run() {
 	s.recv = newFileReceiver(RecvDir(), s.cb())
 	s.clip = StartClipboardWatcher(s.onLocalClipboard)
 	s.paste = newPasteManager(s.conn, s.cb(), s.clip, s.hub, s.recv)
-	s.clipWorker = newClipWorker(s.runClipTask)
+	s.clipWorker = newClipWorker(s.runClipTask, func(fn func()) { fn() })
 
 	// --- low-level input hooks ---
 	st := newInputState(s)
@@ -354,58 +354,69 @@ func (s *serverSession) readLoop() error {
 			_ = s.conn.WriteFrame(MsgPong, nil)
 		case MsgPong:
 		case MsgClipboardText:
-			text, copiedAt := decodeClipboardText(payload)
-			if copiedAt.IsZero() {
-				copiedAt = time.Now()
-			}
-			s.paste.ClearPending(true)
-			s.hub.ClearOffers()
-			if err := s.clip.SetText(text); err != nil {
-				s.cb().log("warn", "写入剪贴板失败: %v", err)
-			}
-			fp := clipboardFingerprint(clipboardContent{Text: text})
-			s.clipState.setOwn(fp, copiedAt)
-			s.clipState.setPeer(fp, copiedAt)
-			s.cb().clipboard(clipboardSummaryAt("recv", clipboardContent{Text: text}, copiedAt))
+			// 剪贴板帧交给串行 worker 应用，避免 readLoop 被剪贴板操作阻塞。
+			payloadCopy := payload
+			s.submitClipApply(func() {
+				text, copiedAt := decodeClipboardText(payloadCopy)
+				if copiedAt.IsZero() {
+					copiedAt = time.Now()
+				}
+				s.paste.ClearPending(true)
+				s.hub.ClearOffers()
+				if err := s.clip.SetText(text); err != nil {
+					s.cb().log("warn", "写入剪贴板失败: %v", err)
+				}
+				fp := clipboardFingerprint(clipboardContent{Text: text})
+				s.clipState.setOwn(fp, copiedAt)
+				s.clipState.setPeer(fp, copiedAt)
+				s.cb().clipboard(clipboardSummaryAt("recv", clipboardContent{Text: text}, copiedAt))
+			})
 		case MsgClipboardClear:
-			s.paste.ClearPending(true)
-			s.hub.ClearOffers()
-			if err := s.clip.Clear(); err != nil {
-				s.cb().log("warn", "清空剪贴板失败: %v", err)
-			}
-			s.clipState.setOwn("", time.Now())
-			s.clipState.setPeer("", time.Now())
+			s.submitClipApply(func() {
+				s.paste.ClearPending(true)
+				s.hub.ClearOffers()
+				if err := s.clip.Clear(); err != nil {
+					s.cb().log("warn", "清空剪贴板失败: %v", err)
+				}
+				s.clipState.setOwn("", time.Now())
+				s.clipState.setPeer("", time.Now())
+			})
 		case MsgClipboardImage:
-			img, copiedAt, derr := decodeClipboardImage(payload)
-			if derr != nil {
-				s.cb().log("warn", "解析剪贴板图片失败: %v", derr)
-				continue
-			}
-			if copiedAt.IsZero() {
-				copiedAt = time.Now()
-			}
-			s.paste.ClearPending(true)
-			s.hub.ClearOffers()
-			if err := s.clip.SetImage(img); err != nil {
-				s.cb().log("warn", "写入剪贴板图片失败: %v", err)
-			}
-			fp := clipboardFingerprint(clipboardContent{Image: &img})
-			s.clipState.setOwn(fp, copiedAt)
-			s.clipState.setPeer(fp, copiedAt)
-			s.cb().clipboard(clipboardSummaryAt("recv", clipboardContent{Image: &img}, copiedAt))
+			payloadCopy := payload
+			s.submitClipApply(func() {
+				img, copiedAt, derr := decodeClipboardImage(payloadCopy)
+				if derr != nil {
+					s.cb().log("warn", "解析剪贴板图片失败: %v", derr)
+					return
+				}
+				if copiedAt.IsZero() {
+					copiedAt = time.Now()
+				}
+				s.paste.ClearPending(true)
+				s.hub.ClearOffers()
+				if err := s.clip.SetImage(img); err != nil {
+					s.cb().log("warn", "写入剪贴板图片失败: %v", err)
+				}
+				fp := clipboardFingerprint(clipboardContent{Image: &img})
+				s.clipState.setOwn(fp, copiedAt)
+				s.clipState.setPeer(fp, copiedAt)
+				s.cb().clipboard(clipboardSummaryAt("recv", clipboardContent{Image: &img}, copiedAt))
+			})
 		case MsgFilesOffer:
 			var offer FilesOffer
 			if err := json.Unmarshal(payload, &offer); err != nil {
 				s.cb().log("warn", "解析文件清单失败: %v", err)
 				continue
 			}
-			s.paste.OnOffer(offer)
-			at := timeFromMillis(offer.CopiedAt)
-			if at.IsZero() {
-				at = time.Now()
-			}
-			s.clipState.setOwn("", at)
-			s.clipState.setPeer(filesOfferFingerprint(offer), at)
+			s.submitClipApply(func() {
+				s.paste.OnOffer(offer)
+				at := timeFromMillis(offer.CopiedAt)
+				if at.IsZero() {
+					at = time.Now()
+				}
+				s.clipState.setOwn("", at)
+				s.clipState.setPeer(filesOfferFingerprint(offer), at)
+			})
 		case MsgFileStart, MsgFileData, MsgFileEnd, MsgFilesDone, MsgFilesAbort:
 			s.recv.Handle(typ, payload)
 		case MsgFilePull:
@@ -456,6 +467,12 @@ const (
 	vkLMenu    = 0xA4
 	vkRMenu    = 0xA5
 )
+
+// switchEdgeMargin 是切屏后光标落点距离共享屏幕边缘的像素边距（滞回区）：
+// 进入远端时虚拟光标落在远端屏幕内侧而不是正好停在退出边界，返回本机后
+// 光标也落在本机边缘内侧。这样鼠标在边缘轻微抖动不会立刻再次切屏，避免
+// 在边界来回弹跳、看起来“卡在边缘”。
+const switchEdgeMargin = 24
 
 type inputState struct {
 	sess   *serverSession
@@ -604,10 +621,14 @@ func (st *inputState) enterRemote(fromY int32) {
 	if s.remote.Swap(true) {
 		return
 	}
+	margin := switchEdgeMargin
+	if maxMargin := max(0, st.peerW-1); margin > maxMargin {
+		margin = maxMargin
+	}
 	if st.side == SideRight {
-		st.vx = 0
+		st.vx = float64(margin)
 	} else {
-		st.vx = float64(st.peerW - 1)
+		st.vx = float64(max(0, st.peerW-1-margin))
 	}
 	fy := clamp01(float64(fromY-st.screen.top) / float64(max(1, st.screen.height-1)))
 	st.vy = fy * float64(max(1, st.peerH-1))
@@ -679,12 +700,20 @@ func (st *inputState) leaveRemote() {
 		s.paste.resetModifiers()
 	}
 
-	// Put the local cursor where the remote cursor left the remote screen.
+	// Put the local cursor a margin inside the shared edge where the remote
+	// cursor left the remote screen, so jitter at the boundary does not
+	// immediately re-enter the remote screen.
 	var lx int32
 	if st.side == SideRight {
-		lx = st.screen.right - 3
+		lx = st.screen.right - 1 - switchEdgeMargin
 	} else {
-		lx = st.screen.left + 2
+		lx = st.screen.left + switchEdgeMargin
+	}
+	if lx < st.screen.left {
+		lx = st.screen.left
+	}
+	if lx > st.screen.right-1 {
+		lx = st.screen.right - 1
 	}
 	fy := clamp01(st.vy / float64(max(1, st.peerH-1)))
 	ly := st.screen.top + int32(math.Round(fy*float64(max(1, st.screen.height-1))))

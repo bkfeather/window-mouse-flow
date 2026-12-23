@@ -83,7 +83,7 @@ func TestInputStateRightEdgeFlow(t *testing.T) {
 		t.Fatalf("expected 1 entry abs event, got %d", len(evs))
 	}
 	nx, ny := absEvent(t, evs[0])
-	wantNX := uint16(0)
+	wantNX := uint16(math.Round(switchEdgeMargin * 65535.0 / 1919))
 	wantNY := uint16(math.Round(540 * 65535.0 / 1079))
 	if nx != wantNX || ny != wantNY {
 		t.Fatalf("entry abs = (%d,%d), want (%d,%d)", nx, ny, wantNX, wantNY)
@@ -103,7 +103,7 @@ func TestInputStateRightEdgeFlow(t *testing.T) {
 		t.Fatalf("expected 1 abs event for remote move, got %d", len(evs))
 	}
 	nx, ny = absEvent(t, evs[0])
-	if want := uint16(math.Round(10 * 65535.0 / 1919)); nx != want {
+	if want := uint16(math.Round((switchEdgeMargin + 10) * 65535.0 / 1919)); nx != want {
 		t.Fatalf("remote nx = %d, want %d", nx, want)
 	}
 	if want := uint16(math.Round(545 * 65535.0 / 1079)); ny != want {
@@ -161,10 +161,11 @@ func TestInputStateRightEdgeFlow(t *testing.T) {
 		}
 	}
 	last := (*warps)[len(*warps)-1]
-	if last[0] != 1917 || last[1] != 545 {
-		t.Fatalf("cursor on return = %v, want [1917 545]", last)
+	wantReturnX := int32(1920 - 1 - switchEdgeMargin)
+	if last[0] != wantReturnX || last[1] != 545 {
+		t.Fatalf("cursor on return = %v, want [%d 545]", last, wantReturnX)
 	}
-	if st.prevX != 1917 || st.prevY != 545 || st.lastX != 1917 || st.lastY != 545 {
+	if st.prevX != wantReturnX || st.prevY != 545 || st.lastX != wantReturnX || st.lastY != 545 {
 		t.Fatalf("tracked position not reset on return: prev=(%d,%d) last=(%d,%d)", st.prevX, st.prevY, st.lastX, st.lastY)
 	}
 
@@ -193,21 +194,31 @@ func TestInputStateLeftEdgeFlow(t *testing.T) {
 		t.Fatalf("expected 1 entry abs event, got %d", len(evs))
 	}
 	nx, ny := absEvent(t, evs[0])
-	if nx != 65535 || ny != 0 {
-		t.Fatalf("left-side entry abs = (%d,%d), want (65535,0)", nx, ny)
+	wantEntryNX := uint16(math.Round((1920 - 1 - switchEdgeMargin) * 65535.0 / 1919))
+	if nx != wantEntryNX || ny != 0 {
+		t.Fatalf("left-side entry abs = (%d,%d), want (%d,0)", nx, ny, wantEntryNX)
 	}
 
-	// Moving right on the remote screen when the entry point is its right edge
-	// immediately crosses back to the local machine.
+	// Entry lands a margin inside the remote screen, so a tiny rightward jitter
+	// must NOT immediately return to the local machine.
 	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 960 + 5, Y: 540}) {
+		t.Fatal("remote move must be blocked")
+	}
+	if !sess.remote.Load() {
+		t.Fatal("small jitter after entry must not leave the remote screen")
+	}
+	_ = drainEvents(sess)
+
+	// Moving past the margin to the far right edge crosses back to the local machine.
+	if !st.onMouse(MouseEvent{Kind: MouseMove, X: 960 + 40, Y: 540}) {
 		t.Fatal("remote move must be blocked")
 	}
 	if sess.remote.Load() {
 		t.Fatal("expected return to local when leaving the client's right edge")
 	}
 	last := (*warps)[len(*warps)-1]
-	if last[0] != 2 {
-		t.Fatalf("cursor on return = %v, want x=2 (left edge of local screen)", last)
+	if last[0] != switchEdgeMargin {
+		t.Fatalf("cursor on return = %v, want x=%d (margin inside local left edge)", last, switchEdgeMargin)
 	}
 	// key-up frames for held keys: none were held, so no frames.
 	if evs = drainEvents(sess); len(evs) != 0 {
