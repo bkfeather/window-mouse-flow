@@ -153,3 +153,7 @@ KVM_LIVE_EXPLORER_TEST=1 go test ./internal/kvm/ -run TestLive -v -count=1
 - 开机自启动写入的是当前用户（HKCU）启动项：默认的 machine 范围安装包在管理员账户下安装时，该项属于执行安装的账户
 - 配置数据库位于 `%APPDATA%\WindowMouseFlow\lconf\conf.mdb`（每用户一份）；bbolt 有文件锁，同时运行两个实例时后启动的实例无法打开数据库（仍可正常使用，但配置不会持久化）
 - `go vet` 会对 Win32 `uintptr → unsafe.Pointer` 的标准系统调用转换给出 4 条 `possible misuse of unsafe.Pointer` 提示，属预期用法
+
+## 开源协议
+
+本项目采用 [MIT License](LICENSE) 开源，可自由使用、修改、分发与商用，但须保留版权与许可声明，软件按「原样」提供、不附带任何担保。
