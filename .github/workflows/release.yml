@@ -1,0 +1,94 @@
+name: Publish GitHub Release
+
+# 当 main 更新（每次发布后 fast-forward）时，自动为最新 v* 标签创建 GitHub Release
+# 并附带 release/<version> 分支上的安装包与可执行文件；也支持手动指定标签触发。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v1.2.3"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_TAG:-}" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(git tag --list 'v*' --sort=-v:refname | head -n1)
+          fi
+          if [ -z "$TAG" ]; then
+            echo "::error::no release tag found"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing $TAG (version $VERSION)"
+
+      - name: Fetch release artifacts
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          git fetch --force origin "refs/heads/release/${VERSION}:refs/remotes/origin/release/${VERSION}"
+          git checkout "refs/remotes/origin/release/${VERSION}" -- \
+            "window-mouse-flow-${VERSION}.exe" \
+            "window-mouse-flow-${VERSION}-installer.exe"
+          ls -la "window-mouse-flow-${VERSION}.exe" "window-mouse-flow-${VERSION}-installer.exe"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "window-mouse-flow-${VERSION}.exe"
+            "window-mouse-flow-${VERSION}-installer.exe"
+          )
+          for f in "${assets[@]}"; do
+            if [ ! -f "$f" ]; then
+              echo "::error::missing release artifact: $f"
+              exit 1
+            fi
+          done
+          NOTES=".github/release-notes/${TAG}.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading/refreshing assets"
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [ -f "$NOTES" ]; then
+              gh release edit "$TAG" --title "WindowMouseFlow ${TAG}" --notes-file "$NOTES"
+            fi
+          else
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" "${assets[@]}" \
+                --title "WindowMouseFlow ${TAG}" \
+                --notes-file "$NOTES" \
+                --verify-tag
+            else
+              gh release create "$TAG" "${assets[@]}" \
+                --title "WindowMouseFlow ${TAG}" \
+                --generate-notes \
+                --verify-tag
+            fi
+          fi
