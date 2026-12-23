@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=GoDeskFlow
+Comment=DeskFlow 风格的键鼠共享、剪贴板同步与文件互传工具
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/window-mouse-flow %u
+Terminal=false
+Type=Application
+Icon=window-mouse-flow
+Categories=Utility;
+StartupWMClass=window-mouse-flow
+
+ 

@@ -1,0 +1,15 @@
+{
+	"fixed": {
+		"file_version": "1.1.0"
+	},
+	"info": {
+		"0409": {
+			"ProductVersion": "1.1.0",
+			"CompanyName": "GoDeskFlow",
+			"FileDescription": "DeskFlow 风格的键鼠共享、剪贴板同步与文件互传工具",
+			"LegalCopyright": "(c) 2026, GoDeskFlow",
+			"ProductName": "GoDeskFlow",
+			"Comments": "GoDeskFlow - keyboard/mouse sharing, clipboard sync and file copy"
+		}
+	}
+}

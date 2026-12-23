@@ -1,0 +1,344 @@
+//go:build windows
+
+package kvm
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"sync"
+	"time"
+)
+
+// Client is the controlled machine: it connects to the server, injects the
+// received keyboard/mouse events with SendInput and exchanges clipboard text
+// and files in both directions. File contents are only pulled from the server
+// when the user pastes.
+type Client struct {
+	cfg Config
+	cb  Callbacks
+
+	mu       sync.Mutex
+	conn     *Conn
+	done     chan struct{}
+	sess     *clientSession
+	state    string
+	message  string
+	peerName string
+	peerAddr string
+}
+
+// NewClient creates a client endpoint. Call Connect to dial the server.
+func NewClient(cfg Config, cb Callbacks) *Client {
+	if cfg.Name == "" {
+		cfg.Name = DefaultName()
+	}
+	return &Client{cfg: cfg, cb: cb, state: StateStopped}
+}
+
+// Connect dials the server and completes the handshake. It returns once the
+// session is established; the session keeps running in the background until
+// the connection drops or Disconnect is called.
+func (c *Client) Connect() error {
+	addr := NormalizeAddr(c.cfg.ServerAddr)
+	if addr == "" {
+		return errors.New("请填写服务端地址")
+	}
+
+	c.mu.Lock()
+	if c.conn != nil || c.state == StateConnecting {
+		c.mu.Unlock()
+		return errors.New("已连接或正在连接")
+	}
+	c.state = StateConnecting
+	c.message = ""
+	c.cfg.ServerAddr = addr
+	c.mu.Unlock()
+	c.publish()
+
+	// 连接尝试与失败日志由调用方（FlowService）记录：自动重连场景下需要限流，
+	// 不能每次重试都刷屏。
+	fail := func(err error) error {
+		c.mu.Lock()
+		c.state = StateError
+		c.message = err.Error()
+		c.mu.Unlock()
+		c.publish()
+		return err
+	}
+
+	nc, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return fail(err)
+	}
+	conn := newConn(nc)
+	_ = nc.SetDeadline(time.Now().Add(10 * time.Second))
+
+	w, h := LocalScreenSize()
+	hello := Handshake{Version: ProtocolVersion, Name: c.cfg.Name, Role: RoleClient, ScreenW: w, ScreenH: h}
+	if err := conn.WriteJSON(MsgHandshake, hello); err != nil {
+		_ = nc.Close()
+		return fail(err)
+	}
+
+	typ, payload, err := conn.ReadFrame()
+	if err != nil {
+		_ = nc.Close()
+		return fail(err)
+	}
+	if typ != MsgHandshake {
+		_ = nc.Close()
+		return fail(fmt.Errorf("服务端首条消息类型错误: %d", typ))
+	}
+	var peer Handshake
+	if err := json.Unmarshal(payload, &peer); err != nil {
+		_ = nc.Close()
+		return fail(fmt.Errorf("解析服务端握手失败: %w", err))
+	}
+	if peer.Role != RoleServer {
+		_ = nc.Close()
+		return fail(fmt.Errorf("对端角色为 %q，不是服务端", peer.Role))
+	}
+	if peer.Version != ProtocolVersion {
+		_ = nc.Close()
+		return fail(fmt.Errorf("协议版本不一致: 服务端=%d 本机=%d", peer.Version, ProtocolVersion))
+	}
+	if peer.Name == "" {
+		peer.Name = "server"
+	}
+	_ = nc.SetDeadline(time.Time{})
+
+	done := make(chan struct{})
+	cs := &clientSession{cli: c, conn: conn, done: done}
+	cs.hub = newFileHub(conn, c.cb)
+	cs.recv = newFileReceiver(RecvDir(), c.cb)
+
+	c.mu.Lock()
+	if c.conn != nil || c.state != StateConnecting {
+		c.mu.Unlock()
+		_ = nc.Close()
+		return errors.New("连接已取消")
+	}
+	c.conn = conn
+	c.done = done
+	c.sess = cs
+	c.state = StateConnected
+	c.peerName = peer.Name
+	c.peerAddr = addr
+	c.message = ""
+	c.mu.Unlock()
+
+	c.cb.log("info", "已连接到服务端 %s (%s)", peer.Name, addr)
+	c.publish()
+
+	// Clipboard sync + lazy file transfer.
+	cs.clip = StartClipboardWatcher(cs.onLocalClipboard)
+	cs.paste = newPasteManager(conn, c.cb, cs.clip, cs.hub, cs.recv)
+	// Keyboard hook that turns Ctrl+V with a pending file offer into a pull.
+	if hooks, herr := startInputHooksFn(InputHandler{OnKey: cs.paste.handleClientKey}); herr != nil {
+		c.cb.log("error", "安装粘贴拦截钩子失败，Ctrl+V 触发文件传输不可用: %v", herr)
+	} else {
+		cs.hooks = hooks
+	}
+
+	go cs.readLoop()
+	return nil
+}
+
+// Done returns a channel that is closed when the current session ends
+// (connection dropped or Disconnect called). It returns nil when the client is
+// not connected. Used by auto-reconnect logic to detect drops.
+func (c *Client) Done() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.done
+}
+
+// Disconnect closes the session and waits for it to wind down.
+func (c *Client) Disconnect() {
+	c.mu.Lock()
+	conn := c.conn
+	done := c.done
+	if c.state == StateError || c.state == StateConnecting {
+		c.state = StateStopped
+		c.message = ""
+	}
+	c.mu.Unlock()
+
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if done != nil {
+		<-done
+	}
+	c.publish()
+}
+
+// Status returns a snapshot of the client state.
+func (c *Client) Status() Status {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Status{
+		Role:       RoleClient,
+		State:      c.state,
+		PeerName:   c.peerName,
+		PeerAddr:   c.peerAddr,
+		ServerAddr: c.cfg.ServerAddr,
+		Message:    c.message,
+	}
+}
+
+func (c *Client) publish() {
+	if c.cb.OnStatus != nil {
+		c.cb.OnStatus(c.Status())
+	}
+}
+
+// clientSession is the live state of one client connection.
+type clientSession struct {
+	cli   *Client
+	conn  *Conn
+	done  chan struct{}
+	clip  *ClipboardWatcher
+	hub   *fileHub
+	recv  *fileReceiver
+	paste *pasteManager
+	hooks *InputHooks
+}
+
+func (cs *clientSession) readLoop() {
+	c := cs.cli
+	conn := cs.conn
+	var retErr error
+	defer func() {
+		if cs.paste != nil {
+			cs.paste.Close()
+		}
+		if cs.hooks != nil {
+			cs.hooks.Stop()
+		}
+		if cs.clip != nil {
+			cs.clip.Stop()
+		}
+		_ = conn.Close()
+
+		c.mu.Lock()
+		if c.conn == conn {
+			c.conn = nil
+			c.done = nil
+			c.sess = nil
+			c.peerName, c.peerAddr = "", ""
+			c.state = StateStopped
+			c.message = ""
+		}
+		c.mu.Unlock()
+		close(cs.done)
+		c.publish()
+
+		if retErr != nil && !errors.Is(retErr, net.ErrClosed) {
+			c.cb.log("warn", "与服务端的连接已断开: %v", retErr)
+		} else {
+			c.cb.log("info", "已断开与服务端的连接")
+		}
+	}()
+
+	for {
+		typ, payload, err := conn.ReadFrame()
+		if err != nil {
+			retErr = err
+			return
+		}
+		switch typ {
+		case MsgPing:
+			_ = conn.WriteFrame(MsgPong, nil)
+		case MsgPong:
+		case MsgMouseAbs:
+			if nx, ny, derr := decodeMouseAbs(payload); derr == nil {
+				injectMouseAbsFn(nx, ny)
+			}
+		case MsgMouseButton:
+			if b, down, derr := decodeMouseButton(payload); derr == nil {
+				injectMouseButtonFn(b, down)
+			}
+		case MsgMouseWheel:
+			if dx, dy, derr := decodeMouseWheel(payload); derr == nil {
+				injectMouseWheelFn(dx, dy)
+			}
+		case MsgKey:
+			if vk, scan, ext, up, derr := decodeKey(payload); derr == nil {
+				injectKeyFn(vk, scan, ext, up)
+			}
+		case MsgClipboardText:
+			text := string(payload)
+			cs.paste.ClearPending(true)
+			cs.hub.ClearOffers()
+			if err := cs.clip.SetText(text); err != nil {
+				c.cb.log("warn", "写入剪贴板失败: %v", err)
+			}
+			c.cb.clipboard(clipboardSummary("recv", clipboardContent{Text: text}))
+		case MsgClipboardClear:
+			cs.paste.ClearPending(true)
+			cs.hub.ClearOffers()
+			if err := cs.clip.Clear(); err != nil {
+				c.cb.log("warn", "清空剪贴板失败: %v", err)
+			}
+		case MsgFilesOffer:
+			var offer FilesOffer
+			if err := json.Unmarshal(payload, &offer); err != nil {
+				c.cb.log("warn", "解析文件清单失败: %v", err)
+				continue
+			}
+			cs.paste.OnOffer(offer)
+		case MsgFileStart, MsgFileData, MsgFileEnd, MsgFilesDone, MsgFilesAbort:
+			cs.recv.Handle(typ, payload)
+		case MsgFilePull:
+			var pull FilePull
+			if err := json.Unmarshal(payload, &pull); err != nil {
+				c.cb.log("warn", "解析文件拉取请求失败: %v", err)
+				continue
+			}
+			go cs.hub.Serve(pull.ID)
+		default:
+			c.cb.log("warn", "收到未知消息类型 %d", typ)
+		}
+	}
+}
+
+// onLocalClipboard runs on the clipboard watcher goroutine whenever the local
+// clipboard changed by another application.
+func (cs *clientSession) onLocalClipboard(content clipboardContent) {
+	select {
+	case <-cs.done:
+		return
+	default:
+	}
+	if cs.paste == nil || cs.hub == nil {
+		return
+	}
+	c := cs.cli
+	// The local clipboard changed: any pending remote offer or older announced
+	// batch no longer matches what is on the clipboard.
+	cs.paste.ClearPending(true)
+	cs.hub.ClearOffers()
+
+	if len(content.Files) > 0 {
+		c.cb.clipboard(clipboardSummary("send", content))
+		cs.hub.Announce(content.Files)
+		return
+	}
+	if content.Text != "" {
+		if len(content.Text) > maxClipboardText {
+			c.cb.log("warn", "剪贴板文本过大 (%d 字节)，已跳过同步", len(content.Text))
+			return
+		}
+		if err := cs.conn.WriteFrame(MsgClipboardText, []byte(content.Text)); err != nil {
+			c.cb.log("warn", "发送剪贴板文本失败: %v", err)
+			return
+		}
+		c.cb.clipboard(clipboardSummary("send", content))
+		return
+	}
+	// Empty clipboard or a format we do not sync (images, ...): tell the peer.
+	_ = cs.conn.WriteFrame(MsgClipboardClear, nil)
+}

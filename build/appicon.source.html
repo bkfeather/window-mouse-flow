@@ -1,0 +1,482 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1024" height="1024"></canvas>
+<script>
+(function () {
+  const W = 1024, H = 1024;
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+
+  // ---------- deterministic random ----------
+  let seed = 20261223;
+  function rnd() { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; }
+  function rr(a, b) { return a + (b - a) * rnd(); }
+  function gauss() { return (rnd() + rnd() + rnd() - 1.5) / 1.5; } // ~[-1,1]
+  function pick(arr) { return arr[Math.floor(rnd() * arr.length)]; }
+
+  // ---------- value noise ----------
+  function h2(x, y) {
+    let h = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967296;
+  }
+  function noise(x, y) {
+    const xi = Math.floor(x), yi = Math.floor(y);
+    const xf = x - xi, yf = y - yi;
+    const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+    const a = h2(xi, yi), b = h2(xi + 1, yi), c = h2(xi, yi + 1), d = h2(xi + 1, yi + 1);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+  }
+  function fbm(x, y) {
+    return noise(x, y) * 0.6 + noise(x * 2.1 + 5.2, y * 2.1 + 1.3) * 0.28 + noise(x * 4.3 + 9, y * 4.3 + 3) * 0.12;
+  }
+
+  function rgb(c, a) { return 'rgba(' + Math.round(c[0]) + ',' + Math.round(c[1]) + ',' + Math.round(c[2]) + ',' + a + ')'; }
+  function jit(c, j) { return [c[0] + rr(-j, j), c[1] + rr(-j, j), c[2] + rr(-j, j)]; }
+  function lerp(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+
+  function roundRect(c, x, y, w, h, r) {
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.arcTo(x + w, y, x + w, y + h, r);
+    c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r);
+    c.arcTo(x, y, x + w, y, r);
+    c.closePath();
+  }
+
+  // curved brush dab
+  function dab(x, y, len, width, angle, color, alpha, curve, blur) {
+    const dx = Math.cos(angle) * len / 2, dy = Math.sin(angle) * len / 2;
+    const nx = -Math.sin(angle), ny = Math.cos(angle);
+    const off = rr(-1, 1) * curve;
+    ctx.filter = blur ? 'blur(' + blur + 'px)' : 'none';
+    ctx.strokeStyle = rgb(color, alpha);
+    ctx.lineWidth = width;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x - dx, y - dy);
+    ctx.quadraticCurveTo(x + nx * off, y + ny * off, x + dx, y + dy);
+    ctx.stroke();
+    ctx.filter = 'none';
+  }
+
+  function blob(x, y, r, color, alpha, blur) {
+    ctx.filter = 'blur(' + blur + 'px)';
+    ctx.fillStyle = rgb(color, alpha);
+    ctx.beginPath();
+    ctx.ellipse(x, y, r, r * rr(0.7, 1), rr(-0.3, 0.3), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.filter = 'none';
+  }
+
+  // ---------- palette ----------
+  const skyStops = [
+    [0.00, [20, 25, 74]],
+    [0.20, [48, 36, 108]],
+    [0.40, [108, 50, 130]],
+    [0.56, [186, 70, 124]],
+    [0.70, [238, 104, 104]],
+    [0.82, [255, 148, 92]],
+    [0.92, [255, 190, 108]],
+    [1.00, [255, 224, 160]],
+  ];
+  function skyColor(t) {
+    t = Math.max(0, Math.min(1, t));
+    for (let i = 1; i < skyStops.length; i++) {
+      if (t <= skyStops[i][0]) {
+        const a = skyStops[i - 1], b = skyStops[i];
+        return lerp(a[1], b[1], (t - a[0]) / (b[0] - a[0]));
+      }
+    }
+    return skyStops[skyStops.length - 1][1];
+  }
+
+  const SUN = { x: 512, y: 566, r: 138 };
+  const HORIZON = 800;
+
+  // cloud banks: clusters of circles (cx, cy, r)
+  const bankLeft = [
+    { x: 108, y: 716, r: 52 },
+    { x: 204, y: 690, r: 66 },
+    { x: 306, y: 706, r: 50 },
+    { x: 372, y: 730, r: 34 },
+  ];
+  const bankRight = [
+    { x: 654, y: 724, r: 36 },
+    { x: 720, y: 694, r: 56 },
+    { x: 820, y: 668, r: 68 },
+    { x: 926, y: 690, r: 52 },
+  ];
+  function bankTop(circles, x) {
+    let best = Infinity;
+    for (const c of circles) {
+      const d = x - c.x;
+      if (Math.abs(d) < c.r) {
+        const y = c.y - Math.sqrt(c.r * c.r - d * d);
+        if (y < best) best = y;
+      }
+    }
+    return best;
+  }
+  function bankBottom(circles, x) {
+    let best = -Infinity;
+    for (const c of circles) {
+      const d = x - c.x;
+      if (Math.abs(d) < c.r) {
+        const y = c.y + Math.sqrt(c.r * c.r - d * d) * 0.62;
+        if (y > best) best = y;
+      }
+    }
+    return best;
+  }
+
+  // ---------- start painting (clipped to rounded square) ----------
+  ctx.save();
+  roundRect(ctx, 0, 0, W, H, 232);
+  ctx.clip();
+
+  // === A. 底色铺染 ===
+  {
+    const g = ctx.createLinearGradient(0, 0, 0, HORIZON);
+    for (const s of skyStops) g.addColorStop(s[0], rgb(s[1], 1));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, HORIZON);
+
+    const gw = ctx.createLinearGradient(0, HORIZON, 0, H);
+    gw.addColorStop(0, 'rgb(66,44,120)');
+    gw.addColorStop(0.35, 'rgb(44,34,96)');
+    gw.addColorStop(1, 'rgb(20,18,54)');
+    ctx.fillStyle = gw;
+    ctx.fillRect(0, HORIZON, W, H - HORIZON);
+  }
+
+  // === B. 大笔泼染（湿画法晕染） ===
+  // 天空色块晕染
+  for (let i = 0; i < 30; i++) {
+    const y = rr(-40, 770);
+    const t = y / HORIZON;
+    const c = jit(skyColor(t), 26);
+    // 冷暖交替的色晕
+    if (rnd() < 0.35) c.splice(0, 3, ...jit(pick([[96, 64, 170], [150, 96, 196], [255, 110, 128], [255, 160, 96], [255, 214, 130]]), 16));
+    blob(rr(-20, 1044), y, rr(90, 230), c, rr(0.10, 0.24), rr(36, 62));
+  }
+  // 地平线暖光带
+  blob(512, HORIZON - 10, 330, [255, 210, 130], 0.50, 56);
+  blob(512, HORIZON - 30, 190, [255, 236, 190], 0.45, 42);
+
+  // 太阳光晕（湿染）
+  blob(SUN.x, SUN.y, 320, [255, 196, 110], 0.42, 70);
+  blob(SUN.x, SUN.y, 200, [255, 228, 160], 0.55, 38);
+
+  // 云团底色晕染（左、右两簇霞云）
+  function washBank(circles, palette) {
+    for (const c of circles) {
+      blob(c.x, c.y + 6, c.r * 1.05, palette.bottom, 0.46, 16);
+      blob(c.x - c.r * 0.12, c.y - c.r * 0.28, c.r * 0.82, palette.top, 0.55, 14);
+      blob(c.x, c.y, c.r * 0.9, palette.mid, 0.34, 18);
+    }
+  }
+  washBank(bankLeft, { top: [255, 216, 170], mid: [244, 132, 140], bottom: [120, 68, 160] });
+  washBank(bankRight, { top: [255, 214, 166], mid: [240, 124, 140], bottom: [112, 64, 158] });
+
+  // === C. 天空笔触（碎笔点彩） ===
+  const skyCool = [[92, 62, 168], [58, 48, 134], [152, 106, 204], [78, 72, 178]];
+  const skyWarm = [[240, 96, 132], [255, 126, 100], [255, 172, 104], [255, 212, 130], [255, 236, 190]];
+  for (let i = 0; i < 860; i++) {
+    const x = rr(0, W), y = rr(0, HORIZON - 8);
+    const t = y / HORIZON;
+    const dx = x - SUN.x, dy = y - SUN.y;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < SUN.r - 8) continue; // keep sun core clean
+    let c;
+    if (dist < SUN.r + 120 && rnd() < 0.55) {
+      c = pick([[255, 236, 178], [255, 208, 126], [255, 170, 96], [255, 140, 84]]);
+    } else if (rnd() < 0.28 + 0.25 * t) {
+      c = pick(t > 0.5 ? skyWarm : skyCool.concat(skyWarm.slice(0, 2)));
+    } else {
+      c = jit(skyColor(t), 22);
+    }
+    const flow = (fbm(x * 0.0032 + 11, y * 0.0032 + 7) - 0.5) * 1.0;
+    const angle = flow + (t > 0.62 ? 0.08 : -0.06) + rr(-0.28, 0.28);
+    dab(x, y, rr(12, 48), rr(2.4, 7.4), angle, jit(c, 8), rr(0.10, 0.30), rr(3, 11));
+  }
+
+  // === D. 太阳本体 ===
+  {
+    // 太阳周围放射状光笔触
+    for (let i = 0; i < 150; i++) {
+      const a = rr(0, Math.PI * 2);
+      const r = SUN.r + rr(-16, 88);
+      const x = SUN.x + Math.cos(a) * r, y = SUN.y + Math.sin(a) * r;
+      const c = pick([[255, 238, 184], [255, 214, 132], [255, 176, 98], [255, 146, 86], [255, 116, 78]]);
+      dab(x, y, rr(14, 34), rr(3, 7), a + rr(-0.35, 0.35), c, rr(0.28, 0.62), rr(2, 6));
+    }
+    // 太阳本体
+    const gs = ctx.createRadialGradient(SUN.x - 10, SUN.y - 14, 6, SUN.x, SUN.y, SUN.r);
+    gs.addColorStop(0, 'rgb(255,247,214)');
+    gs.addColorStop(0.36, 'rgb(255,226,138)');
+    gs.addColorStop(0.68, 'rgb(255,178,82)');
+    gs.addColorStop(1, 'rgb(255,124,70)');
+    ctx.fillStyle = gs;
+    ctx.beginPath();
+    ctx.arc(SUN.x, SUN.y, SUN.r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 太阳内部旋涂笔触
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(SUN.x, SUN.y, SUN.r - 1, 0, Math.PI * 2);
+    ctx.clip();
+    for (let i = 0; i < 170; i++) {
+      const a = rr(0, Math.PI * 2);
+      const r = Math.sqrt(rnd()) * SUN.r;
+      const x = SUN.x + Math.cos(a) * r, y = SUN.y + Math.sin(a) * r;
+      const depth = r / SUN.r;
+      const c = depth < 0.4
+        ? pick([[255, 249, 222], [255, 240, 190], [255, 232, 160]])
+        : depth < 0.75
+          ? pick([[255, 230, 150], [255, 214, 124], [255, 196, 104]])
+          : pick([[255, 182, 92], [255, 156, 76], [255, 126, 66]]);
+      const ang = a + Math.PI / 2 + rr(-0.55, 0.55);
+      dab(x, y, rr(16, 38), rr(4, 9), ang, c, rr(0.20, 0.44), rr(3, 8));
+    }
+    ctx.restore();
+
+    // 太阳边缘破笔（打破轮廓，更松弛）
+    for (let i = 0; i < 42; i++) {
+      const a = rr(0, Math.PI * 2);
+      const r = SUN.r + rr(-8, 14);
+      const x = SUN.x + Math.cos(a) * r, y = SUN.y + Math.sin(a) * r;
+      const c = pick([[255, 206, 116], [255, 170, 90], [255, 132, 72], [255, 226, 150]]);
+      dab(x, y, rr(16, 30), rr(4, 8), a + rr(-0.4, 0.4), c, rr(0.4, 0.7), rr(2, 5));
+    }
+  }
+
+  // 太阳与云团之间的轻雾（让层次柔和）
+  blob(512, 742, 240, [255, 178, 120], 0.22, 30);
+
+  // === E. 霞云笔触（左右两簇，受光面暖、背光面紫） ===
+  function paintBank(circles, x0, x1) {
+    // 云体内部笔触
+    for (let i = 0; i < 170; i++) {
+      const x = rr(x0, x1);
+      const top = bankTop(circles, x), bot = bankBottom(circles, x);
+      if (top === Infinity || bot === -Infinity) continue;
+      const y = rr(top + 4, bot);
+      const k = (y - top) / Math.max(1, bot - top); // 0 顶部受光 → 1 底部背光
+      let c;
+      if (k < 0.24) c = pick([[255, 224, 186], [255, 206, 160], [255, 234, 204]]);
+      else if (k < 0.55) c = pick([[252, 152, 140], [248, 128, 140], [255, 178, 132]]);
+      else c = pick([[196, 92, 156], [150, 78, 170], [112, 64, 158], [176, 88, 150]]);
+      const ang = rr(-0.22, 0.22);
+      dab(x, y, rr(14, 40), rr(3, 8), ang, jit(c, 10), rr(0.25, 0.52), rr(3, 9));
+    }
+    // 云顶勾染亮笔
+    for (let x = x0 + 6; x < x1 - 4; x += rr(10, 20)) {
+      const top = bankTop(circles, x);
+      if (top === Infinity) continue;
+      const c = pick([[255, 236, 200], [255, 216, 170], [255, 200, 160]]);
+      dab(x, top + rr(2, 9), rr(14, 30), rr(3, 6), rr(-0.18, 0.18), c, rr(0.4, 0.7), rr(2, 5));
+    }
+    // 云底暗笔
+    for (let x = x0 + 8; x < x1 - 6; x += rr(14, 28)) {
+      const bot = bankBottom(circles, x);
+      if (bot === -Infinity) continue;
+      const c = pick([[92, 56, 148], [118, 66, 160], [70, 48, 132]]);
+      dab(x, bot + rr(-4, 8), rr(16, 36), rr(3, 7), rr(-0.15, 0.15), c, rr(0.32, 0.55), rr(2, 6));
+    }
+  }
+  paintBank(bankLeft, 44, 410);
+  paintBank(bankRight, 612, 986);
+
+  // === F. 水面与倒影 ===
+  {
+    // 水面碎笔（横向波纹）
+    for (let i = 0; i < 460; i++) {
+      const x = rr(0, W), y = rr(HORIZON + 4, H + 6);
+      const depth = (y - HORIZON) / (H - HORIZON);
+      let c;
+      const nearReflect = Math.abs(x - 512) < 60 + depth * 120;
+      const r = rnd();
+      if (nearReflect && r < 0.42) c = pick([[255, 206, 128], [255, 172, 98], [255, 232, 178], [255, 148, 86]]);
+      else if (r < 0.5) c = pick([[120, 84, 182], [88, 66, 156], [150, 92, 168]]);
+      else if (r < 0.62) c = pick([[186, 82, 138], [214, 96, 132], [132, 72, 160]]);
+      else c = jit(pick([[46, 36, 100], [34, 28, 82], [58, 42, 116], [26, 22, 66]]), 8);
+      const len = 18 + depth * 74;
+      dab(x, y, rr(len * 0.6, len), rr(2.6, 6.6), rr(-0.05, 0.05) + 0.02, c, rr(0.14, 0.36), rr(1, 4));
+    }
+    // 水平线暖光
+    for (let x = 10; x < W; x += rr(14, 30)) {
+      const c = pick([[255, 206, 134], [255, 176, 108], [244, 128, 118], [255, 232, 178]]);
+      dab(x, HORIZON + rr(-4, 5), rr(16, 40), rr(3, 7), rr(-0.04, 0.04), c, rr(0.3, 0.58), rr(1, 4));
+    }
+    // 太阳在水面的破碎倒影（印象派短笔触）
+    for (let y = HORIZON + 10; y < 1002; y += rr(7, 12)) {
+      const depth = (y - HORIZON) / 200;
+      const spread = 16 + depth * 78;
+      const cx = 512 + Math.sin((y - HORIZON) * 0.045) * 14 + gauss() * 10;
+      const n = 2 + Math.floor(rnd() * 3);
+      for (let k = 0; k < n; k++) {
+        const off = rr(-spread, spread);
+        const wlen = (24 + depth * 40) * rr(0.5, 1.25);
+        const fade = 1 - depth * 0.35;
+        const c = pick([[255, 236, 184], [255, 214, 132], [255, 182, 100], [255, 150, 86], [255, 246, 214]]);
+        dab(cx + off, y + rr(-2, 2), wlen, rr(3, 5.6), rr(-0.03, 0.03), c, rr(0.50, 0.85) * fade, rr(1, 3));
+      }
+      // 暗色水纹穿插，打破倒影
+      if (rnd() < 0.8) {
+        const off = rr(-spread * 1.1, spread * 1.1);
+        dab(cx + off, y + rr(2, 5), rr(20, 46), rr(2.5, 5), rr(-0.03, 0.03), pick([[56, 40, 116], [40, 32, 96], [82, 52, 136]]), rr(0.35, 0.6), rr(1, 3));
+      }
+    }
+  }
+
+  // === G. 勾勒：松动的墨线/炭笔线 ===
+  const INK = [32, 23, 64];
+  function sketchLine(pts, wobble, lw, alpha, gapChance, ink, seedOff) {
+    const col = ink || INK;
+    const so = seedOff || 0;
+    let pen = true;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    let prev = null;
+    for (let i = 0; i < pts.length; i++) {
+      const p = [pts[i][0] + gauss() * wobble, pts[i][1] + gauss() * wobble];
+      // 笔压变化：粗细、浓淡随笔势起伏，模拟炭笔/毛笔的提按
+      const w = lw * (0.5 + 0.95 * noise(i * 0.21 + so + 3.7, 1.3 + lw * 0.37));
+      const a = alpha * (0.72 + 0.5 * noise(i * 0.33 + so + 9.1, 4.2));
+      if (rnd() < gapChance) { pen = false; }
+      else if (!pen) { pen = true; prev = p; }
+      if (pen && prev) {
+        ctx.strokeStyle = rgb(col, a);
+        ctx.lineWidth = w;
+        ctx.beginPath();
+        ctx.moveTo(prev[0], prev[1]);
+        ctx.lineTo(p[0], p[1]);
+        ctx.stroke();
+      }
+      prev = p;
+    }
+  }
+
+  // 1) 太阳轮廓：两段断续弧线
+  {
+    const mkArc = (a0, a1, rad, jitter) => {
+      const pts = [];
+      for (let a = a0; a <= a1; a += 0.055) {
+        const r = rad + noise(a * 2.2, 3.1) * jitter;
+        pts.push([SUN.x + Math.cos(a) * r, SUN.y + Math.sin(a) * r]);
+      }
+      return pts;
+    };
+    sketchLine(mkArc(-2.78, -1.04, SUN.r + 3, 5), 1.3, 5.0, 0.62, 0.035, null, 1.1);
+    sketchLine(mkArc(-0.86, 0.32, SUN.r + 4, 5), 1.3, 4.4, 0.55, 0.05, null, 5.3);
+    sketchLine(mkArc(2.62, 3.58, SUN.r + 2, 5), 1.3, 3.8, 0.44, 0.05, null, 8.7);
+    // 内侧高光弧（暖色提笔）
+    sketchLine(mkArc(-2.5, -1.35, SUN.r - 28, 4), 1.1, 5.0, 0.55, 0.05, [255, 246, 214], 2.9);
+  }
+  // 2) 霞云轮廓：沿云顶的勾线
+  {
+    const cloudLine = (circles, x0, x1) => {
+      const pts = [];
+      for (let x = x0; x <= x1; x += 11) {
+        const top = bankTop(circles, x);
+        if (top === Infinity) continue;
+        pts.push([x, top - 2]);
+      }
+      sketchLine(pts, 1.6, 4.8, 0.60, 0.035, null, x0 * 0.01);
+      // 云底短勾
+      const pts2 = [];
+      for (let x = x0 + 20; x <= x1 - 16; x += 16) {
+        const bot = bankBottom(circles, x);
+        if (bot === -Infinity) continue;
+        pts2.push([x, bot + 3]);
+      }
+      sketchLine(pts2, 1.6, 3.4, 0.42, 0.08, null, x0 * 0.02 + 4);
+    };
+    cloudLine(bankLeft, 58, 398);
+    cloudLine(bankRight, 622, 982);
+  }
+  // 3) 地平线：两条松动的长线
+  {
+    const pts = [];
+    for (let x = 16; x <= W - 12; x += 14) {
+      pts.push([x, HORIZON + Math.sin(x * 0.013) * 2.5]);
+    }
+    sketchLine(pts, 1.5, 4.4, 0.62, 0.02, null, 4.4);
+    sketchLine(pts.map(p => [p[0] + 6, p[1] + 6]), 1.8, 2.6, 0.40, 0.06, null, 7.2);
+  }
+  // 4) 水面波纹小勾
+  for (let i = 0; i < 11; i++) {
+    const cx = rr(70, W - 70), cy = rr(HORIZON + 26, H - 40);
+    const len = rr(36, 96), a = rr(0, Math.PI * 2), amp = rr(4, 10);
+    const pts = [];
+    for (let t = -len / 2; t <= len / 2; t += 8) {
+      const x = cx + Math.cos(a) * t, y = cy + Math.sin(a) * t;
+      pts.push([x, y + Math.sin(t * 0.22 + i) * amp * 0.4]);
+    }
+    sketchLine(pts, 1.2, rr(2.4, 3.8), rr(0.42, 0.62), 0.05, null, i * 1.7);
+  }
+  // 5) 飞鸟（墨线小勾）
+  function bird(x, y, s) {
+    ctx.strokeStyle = rgb(INK, 0.68);
+    ctx.lineWidth = Math.max(2.6, s * 0.16);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x - s, y + s * 0.24);
+    ctx.quadraticCurveTo(x - s * 0.42, y - s * 0.42, x, y + s * 0.06);
+    ctx.quadraticCurveTo(x + s * 0.42, y - s * 0.42, x + s, y + s * 0.24);
+    ctx.stroke();
+  }
+  bird(716, 300, 26);
+  bird(770, 262, 19);
+  bird(662, 264, 15);
+  bird(214, 330, 18);
+  // 6) 高空几笔游丝（风的流向）
+  {
+    const swirl = (cx, cy, r, a0, a1, col, alpha) => {
+      const pts = [];
+      for (let a = a0; a <= a1; a += 0.08) {
+        const rad = r + Math.sin(a * 2 + cx) * 8;
+        pts.push([cx + Math.cos(a) * rad, cy + Math.sin(a) * rad * 0.72]);
+      }
+      sketchLine(pts, 1.4, 3.2, alpha, 0.06, col);
+    };
+    swirl(280, 190, 96, 3.5, 5.55, [96, 72, 172], 0.34);
+    swirl(824, 392, 62, 0.2, 1.9, [128, 96, 196], 0.30);
+  }
+
+  // === H. 画布肌理与收尾 ===
+  // 细碎笔触飞白
+  for (let i = 0; i < 520; i++) {
+    const x = rr(0, W), y = rr(0, H);
+    const light = rnd() < 0.5;
+    ctx.fillStyle = light ? 'rgba(255,246,232,' + rr(0.02, 0.07).toFixed(3) + ')' : 'rgba(20,14,50,' + rr(0.02, 0.06).toFixed(3) + ')';
+    ctx.beginPath();
+    ctx.ellipse(x, y, rr(0.8, 2.4), rr(0.8, 2.4), rr(0, 3), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  // 轻微暗角，聚焦中心光感
+  {
+    const v = ctx.createRadialGradient(512, 560, 280, 512, 560, 760);
+    v.addColorStop(0, 'rgba(12,10,36,0)');
+    v.addColorStop(1, 'rgba(12,10,36,0.22)');
+    ctx.fillStyle = v;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  ctx.restore();
+})();
+</script>
+</body>
+</html>

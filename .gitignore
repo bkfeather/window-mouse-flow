@@ -1,0 +1,13 @@
+.task
+.wails
+bin
+.idea
+.tools
+frontend/node_modules
+# Wails 生成的绑定与 Vite 构建产物不入库
+frontend/bindings
+frontend/dist
+*.exe
+*.syso
+build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
+logs/
