@@ -1,10 +1,10 @@
 {
 	"fixed": {
-		"file_version": "1.2.2"
+		"file_version": "1.2.3"
 	},
 	"info": {
 		"0409": {
-			"ProductVersion": "1.2.2",
+			"ProductVersion": "1.2.3",
 			"CompanyName": "WindowMouseFlow",
 			"FileDescription": "WindowMouseFlow - 键鼠共享、剪贴板同步与文件互传工具",
 			"LegalCopyright": "(c) 2026, WindowMouseFlow",
