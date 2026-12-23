@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,6 +16,11 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 )
+
+// serviceSDDL grants the interactive user (IU) and service accounts the right
+// to start/stop/query the helper service so the non-elevated GUI app can start
+// it at launch and stop it (with both SYSTEM workers) when the app exits.
+const serviceSDDL = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWRPWPLOCRRC;;;SU)"
 
 // enablePrivileges enables the privileges the LocalSystem service needs to
 // duplicate winlogon's token and call CreateProcessAsUser in the console
@@ -325,10 +331,117 @@ func InstallService() error {
 		return fmt.Errorf("创建服务失败: %w", err)
 	}
 	defer s.Close()
+	// 允许交互用户启停服务：程序启动时拉起、退出时停止（连同两个 worker 一起结束）。
+	if out, serr := exec.Command("sc.exe", "sdset", ServiceName, serviceSDDL).CombinedOutput(); serr != nil {
+		logf("设置服务安全描述符失败: %v (%s)", serr, strings.TrimSpace(string(out)))
+	}
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("启动服务失败: %w", err)
 	}
 	logf("服务安装并启动成功: %s", exe)
+	return nil
+}
+
+// openServiceForControl opens the SCM and the helper service with only the
+// rights an interactive user has been granted (query status / start / stop).
+func openServiceForControl(name string) (scm windows.Handle, svcHandle windows.Handle, err error) {
+	scm, err = windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return 0, 0, err
+	}
+	namep, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		_ = windows.CloseServiceHandle(scm)
+		return 0, 0, err
+	}
+	h, err := windows.OpenService(scm, namep, windows.SERVICE_QUERY_STATUS|windows.SERVICE_START|windows.SERVICE_STOP)
+	if err != nil {
+		_ = windows.CloseServiceHandle(scm)
+		return 0, 0, err
+	}
+	return scm, h, nil
+}
+
+func queryServiceState(h windows.Handle) (uint32, error) {
+	var ssp windows.SERVICE_STATUS_PROCESS
+	var needed uint32
+	if err := windows.QueryServiceStatusEx(h, windows.SC_STATUS_PROCESS_INFO, (*byte)(unsafe.Pointer(&ssp)), uint32(unsafe.Sizeof(ssp)), &needed); err != nil {
+		return 0, err
+	}
+	return ssp.CurrentState, nil
+}
+
+// StartService starts the helper service if it is installed and stopped.
+// It is a no-op when the service is not installed or the caller lacks the
+// start right (for example services created by versions <= 1.2.1, which are
+// recreated with the new security descriptor by the installer / repair button).
+func StartService() error {
+	scm, h, err := openServiceForControl(ServiceName)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil
+		}
+		return err
+	}
+	defer windows.CloseServiceHandle(h)
+	defer windows.CloseServiceHandle(scm)
+
+	st, err := queryServiceState(h)
+	if err != nil {
+		return err
+	}
+	if st == windows.SERVICE_RUNNING || st == windows.SERVICE_START_PENDING {
+		return nil
+	}
+	if err := windows.StartService(h, 0, nil); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		return err
+	}
+	// 等待服务进入运行状态（最多 3 秒），让 worker 尽快就绪。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, qerr := queryServiceState(h); qerr == nil && st == windows.SERVICE_RUNNING {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
+}
+
+// StopService stops the helper service. The service handler terminates both
+// SYSTEM worker processes before the service exits, so closing the GUI app
+// leaves no helper sub-process behind. Not installed / not running is a no-op.
+func StopService() error {
+	scm, h, err := openServiceForControl(ServiceName)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) || errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil
+		}
+		return err
+	}
+	defer windows.CloseServiceHandle(h)
+	defer windows.CloseServiceHandle(scm)
+
+	st, err := queryServiceState(h)
+	if err != nil {
+		return err
+	}
+	if st == windows.SERVICE_STOPPED || st == windows.SERVICE_STOP_PENDING {
+		return nil
+	}
+	var status windows.SERVICE_STATUS
+	if err := windows.ControlService(h, windows.SERVICE_CONTROL_STOP, &status); err != nil {
+		if errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+			return nil
+		}
+		return err
+	}
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, qerr := queryServiceState(h); qerr == nil && st == windows.SERVICE_STOPPED {
+			return nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	return nil
 }
 

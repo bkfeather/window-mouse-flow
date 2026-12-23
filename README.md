@@ -24,6 +24,7 @@
     4. 被控端 GUI 客户端把收到的键鼠事件经命名管道转发给助手注入；助手未安装/不可达时回退为原进程内 `SendInput`（普通窗口仍可控制）
   - machine 范围的 NSIS 安装包会自动安装并启动该服务（升级前先停止删除旧服务），卸载时停止并删除服务；用户态安装或在界面「本机信息 → 权限助手 → 安装/修复」可弹出 UAC 提权安装，也可命令行执行 `window-mouse-flow.exe --install-helper` / `--uninstall-helper`
   - 界面「权限助手」一栏显示状态（已连接 · 可控制 UAC 弹窗与管理员窗口 / 未连接 · 仅能控制普通窗口）；诊断日志：`%ProgramData%\WindowMouseFlow\helper.log`
+  - 进程生命周期：程序启动时自动拉起 `WindowMouseFlowHelper` 服务（服务 SDDL 允许交互用户启停，无需提权），**退出程序时停止该服务，服务会同时结束 default / secure 两个 SYSTEM worker 子进程**，关闭后不残留 `window-mouse-flow.exe` 进程；安装包安装/卸载前会先结束正在运行的程序与助手进程
 - **剪贴板同步**
   - 复制文本（`CF_UNICODETEXT`）自动同步到对端，双向
   - 通过 `GetClipboardSequenceNumber` 轮询监视剪贴板；程序写入剪贴板时更新序号，避免回环重复发送

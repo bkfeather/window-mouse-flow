@@ -163,6 +163,12 @@ func (s *FlowService) notifyConfigChanged(cfg AppConfig) {
 func (s *FlowService) ServiceStartup(ctx context.Context, options application.ServiceOptions) error {
 	s.initConfigStore()
 
+	// 程序启动时拉起权限助手服务（若已安装且处于停止状态）；退出时再停止，
+	// 保证关闭程序后不残留任何助手子进程。
+	if err := helper.StartService(); err != nil {
+		s.addLog("warn", "启动权限助手服务失败: %v", err)
+	}
+
 	s.mu.Lock()
 	cfg := s.cfg
 	s.mu.Unlock()
@@ -191,6 +197,11 @@ func (s *FlowService) ServiceShutdown() error {
 	s.mu.Unlock()
 	if db != nil {
 		_ = db.Close()
+	}
+	// 关闭程序时停止权限助手服务：服务退出时会结束 default / secure 两个
+	// SYSTEM worker 子进程，关闭后不再残留任何 window-mouse-flow 进程。
+	if err := helper.StopService(); err != nil {
+		s.addLog("warn", "停止权限助手服务失败: %v", err)
 	}
 	return nil
 }

@@ -90,6 +90,11 @@ Section
 
     !insertmacro wails.webview2runtime
 
+    ; Close any running instances (GUI app, helper service and its workers) so
+    ; the executable files are not locked while being replaced.
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
+    Sleep 500
+
     ; Stop and remove existing permission helper services before replacing files
     ; (their SYSTEM workers run from $INSTDIR\${PRODUCT_EXECUTABLE} and would lock the exe).
     ; Also removes the legacy GoDeskFlowHelper service from versions <= 1.2.0.
@@ -146,6 +151,10 @@ SectionEnd
 
 Section "uninstall"
     !insertmacro wails.setShellContext
+
+    ; Close any running instances before removing files.
+    nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM "${PRODUCT_EXECUTABLE}"'
+    Sleep 500
 
     ; Stop and remove the permission helper services (only if registered).
     !if "${WAILS_INSTALL_SCOPE}" != "user"
