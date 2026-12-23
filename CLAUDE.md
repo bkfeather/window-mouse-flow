@@ -43,7 +43,7 @@ wails3 package                       # bin/window-mouse-flow-amd64-installer.exe
 ### 修改公开类型或服务方法后
 
 - `FlowService` 方法或事件结构体（如 `internal/kvm.ClipboardEvent`、`TransferEvent`）被前端使用，字段变化后要运行 `wails3 generate bindings -clean=true -ts -i ./...`，否则 `vue-tsc` 找不到新字段（`frontend/bindings` 被 `.gitignore` 忽略）。
-- 协议帧格式/消息字段变化时，修改 `internal/kvm/protocol.go` 并递增 `ProtocolVersion`。当前版本为 `2`（1.2.x 的 v1 与 1.3.x 的 v2 不互通，发布说明里要提示两端同时升级）。
+- 协议帧格式/消息字段变化时，修改 `internal/kvm/protocol.go` 并递增 `ProtocolVersion`。当前版本为 `3`（1.2.x 的 v1、1.3.x 的 v2 与本版 v3 不互通，发布说明里要提示两端同时升级）；v3 新增 `MsgClipboardImage`。`MaxFrameSize = 64 MiB` 用于容纳 4K 未压缩 `CF_DIB` 图片单帧。
 
 ### 版本号与发布
 
@@ -77,11 +77,12 @@ wails3 package                       # bin/window-mouse-flow-amd64-installer.exe
 - **剪贴板同步是切屏触发的（`clipboard_sync.go`）**：
   - 两边各自保留独立剪贴板，本地复制不再实时跨屏发送；
   - 服务端 `enterRemote` 调 `handoffClipboardToClient()` 推送本机剪贴板；`leaveRemote` 调 `requestClientClipboard()` 发送 `MsgClipboardRequest`，被控端 `handoffClipboardToServer()` 回传当前剪贴板；
-  - 文本直接 `SetText`；文件只调用 `fileHub.Announce(paths, copiedAt)` 发清单；空白/不同步格式（图片等）直接跳过，不覆盖目标端；远端待粘贴文件清单（`pasteManager.HasPending()`）在切屏时跳过，避免误清空来源端；
+  - 文本直接 `SetText`；图片走 `MsgClipboardImage`（`pushClipboard` → `encodeClipboardImage`，负载 `[format:1][copiedAt:int64 LE 毫秒][data]`），接收端 `ClipboardWatcher.SetImage` 写回剪贴板；文件只调用 `fileHub.Announce(paths, copiedAt)` 发清单；空白/不支持格式直接跳过，不覆盖目标端；远端待粘贴文件清单（`pasteManager.HasPending()`）在切屏时跳过，避免误清空来源端；
   - `ClipboardWatcher`（`clipboard_windows.go`）每 250ms 轮询 `GetClipboardSequenceNumber`，自身 `SetText/SetFiles/Clear` 会更新 `lastSeq` 防止回环；`LastChange()` 记录最近一次检测/写入时间，作为“复制时间”的近似值；
-  - `clipSyncState` 跟踪本端 `ownFP/ownAt` 与已知对端 `peerFP`，内容指纹相同则跳过同步（日志“跳过重复同步”），因此快速来回切屏不会重复复制；`ClipboardText` 负载为 JSON `{text, copiedAt}`，`FilesOffer` 带可选 `copiedAt`，界面显示“复制于 HH:MM:SS”；
+  - `clipSyncState` 跟踪本端 `ownFP/ownAt` 与已知对端 `peerFP`，内容指纹相同则跳过同步（日志“跳过重复同步”），因此快速来回切屏不会重复复制；图片指纹对图片字节做 SHA-256（忽略格式标签，避免 CF_DIB/CF_DIBV5 或 PNG 写入的多格式导致重复同步）；`ClipboardText` 负载为 JSON `{text, copiedAt}`，`FilesOffer` 带可选 `copiedAt`，界面显示“复制于 HH:MM:SS”；
   - 切屏交接必须走每会话的串行 `clipWorker`（`submitClip`/`runClipTask`）：同一时间只运行一个剪贴板检测/复制任务；任务进行中发生的新切屏只保留最新方向，等当前任务结束后再执行，禁止改回 `go s.handoffClipboardToClient()` 这类并发 goroutine 写法（`TestClipWorkerSerializesAndCoalesces` 锁定该行为）；底层 Win32 剪贴板读写由 `ClipboardWatcher.mu` 互斥；
   - `onLocalClipboard` 只清理待粘贴远端清单，并且仅当内容指纹变化时才 `hub.ClearOffers()`（重复复制相同文件保留已有清单）。
+- **图片剪贴板（`clipboard_windows.go`）**：读取优先级 文件列表 `CF_HDROP` > 非空文本 `CF_UNICODETEXT` > 图片（注册格式 `PNG` > `CF_DIB` > `CF_DIBV5`，Snipaste/浏览器/截图工具通常提供 PNG/DIB）；图片字节按原始格式传输，接收端 `setClipboardImageLocked` 写入原格式；PNG 还会经 `pngToDIB` 解码为 32 位 bottom-up `CF_DIB` 一起放入剪贴板，以兼容只认 DIB 的程序；`clipboardImageHeaderLen = 9`、单张图上限 `maxClipboardImageBytes = MaxFrameSize - 16`；`ClipboardEvent.Kind` 可为 `text|files|image`；
 - **文件懒传输**：复制时 `fileHub.Announce` 只发相对路径+大小元数据；接收端 `pasteManager.OnOffer` 登记 pending 并清空本机剪贴板；用户按 `Ctrl+V`（服务端本地由钩子 `handleKey` 拦截，被控端由 `handleClientKey` 接受转发按键）才发 `MsgFilePull`，`fileHub.Serve` 流式发送。资源管理器目标文件夹通过 `explorer_windows.go` 的 `Shell.Application` COM 解析后直接写入（重名自动 `名称 (2).ext`）；其他程序回退到 `%TEMP%\WindowMouseFlow\recv\<id>` 再 `SetFiles` + 合成粘贴。测试通过 `*_fn` 变量桩替换钩子/注入/资源管理器查询。
 - `transfer.go`：`fileHub`、`fileReceiver`、`collectFiles`、`sanitizeRelPath`（拒绝绝对路径/盘符/`..`）、`clipboardSummary`/`clipboardSummaryAt`；`types.go`：`Config`、`Status`、`ClipboardEvent`、`TransferEvent`、`Callbacks` 等。
 

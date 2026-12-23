@@ -375,6 +375,24 @@ func (s *serverSession) readLoop() error {
 			}
 			s.clipState.setOwn("", time.Now())
 			s.clipState.setPeer("", time.Now())
+		case MsgClipboardImage:
+			img, copiedAt, derr := decodeClipboardImage(payload)
+			if derr != nil {
+				s.cb().log("warn", "解析剪贴板图片失败: %v", derr)
+				continue
+			}
+			if copiedAt.IsZero() {
+				copiedAt = time.Now()
+			}
+			s.paste.ClearPending(true)
+			s.hub.ClearOffers()
+			if err := s.clip.SetImage(img); err != nil {
+				s.cb().log("warn", "写入剪贴板图片失败: %v", err)
+			}
+			fp := clipboardFingerprint(clipboardContent{Image: &img})
+			s.clipState.setOwn(fp, copiedAt)
+			s.clipState.setPeer(fp, copiedAt)
+			s.cb().clipboard(clipboardSummaryAt("recv", clipboardContent{Image: &img}, copiedAt))
 		case MsgFilesOffer:
 			var offer FilesOffer
 			if err := json.Unmarshal(payload, &offer); err != nil {

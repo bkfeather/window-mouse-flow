@@ -16,11 +16,13 @@ import (
 const (
 	// ProtocolVersion is bumped whenever the frame format changes.
 	// v2: clipboard is synced at screen switches only; added MsgClipboardRequest.
-	ProtocolVersion = 2
+	// v3: added MsgClipboardImage for image clipboard (PNG / CF_DIB / CF_DIBV5).
+	ProtocolVersion = 3
 	// DefaultPort is the TCP port used unless the user picks another one.
 	DefaultPort = 24800
-	// MaxFrameSize guards against malformed / hostile frames.
-	MaxFrameSize = 8 << 20
+	// MaxFrameSize guards against malformed / hostile frames. It must fit a 4K
+	// uncompressed CF_DIB clipboard image (~33 MiB) in a single frame.
+	MaxFrameSize = 64 << 20
 	// fileChunkSize is the payload size of each MsgFileData frame.
 	fileChunkSize = 64 << 10
 	// maxClipboardText is the largest text clipboard we are willing to sync.
@@ -51,8 +53,13 @@ const (
 	MsgClipboardClear // empty payload: peer clipboard now holds unsupported/empty content
 	// MsgClipboardRequest (empty payload, server -> client): the cursor is
 	// leaving the client screen, reply with the client's current clipboard
-	// (MsgClipboardText / MsgFilesOffer) so it is copied to the server.
+	// (MsgClipboardText / MsgFilesOffer / MsgClipboardImage) so it is copied to
+	// the server.
 	MsgClipboardRequest
+	// MsgClipboardImage: clipboard image. Payload:
+	// [format:1][copiedAt:int64 LE millis][image data...], format:
+	// 1 = CF_DIB, 2 = CF_DIBV5, 3 = PNG (registered "PNG" format).
+	MsgClipboardImage
 )
 
 // Handshake is exchanged once after connecting.

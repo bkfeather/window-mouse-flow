@@ -642,6 +642,9 @@ func clipboardSummary(direction string, c clipboardContent) ClipboardEvent {
 	if len(c.Files) > 0 {
 		ev.Kind = "files"
 		ev.Size = len(c.Files)
+	} else if c.Image != nil && len(c.Image.Data) > 0 {
+		ev.Kind = "image"
+		ev.Size = len(c.Image.Data)
 	} else {
 		ev.Kind = "text"
 		ev.Size = len([]rune(c.Text))

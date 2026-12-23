@@ -4,7 +4,10 @@ package kvm
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/png"
 	"net"
 	"os"
 	"path/filepath"
@@ -441,6 +444,8 @@ func restoreClipboard(c clipboardContent) {
 		_ = setClipboardFilesLocked(c.Files)
 	case c.Text != "":
 		_ = setClipboardTextLocked(c.Text)
+	case c.Image != nil && len(c.Image.Data) > 0:
+		_ = setClipboardImageLocked(*c.Image)
 	default:
 		procEmptyClipboard.Call()
 	}
@@ -455,6 +460,38 @@ func rawSetText(t *testing.T, s string) {
 	if err := setClipboardTextLocked(s); err != nil {
 		t.Fatalf("set text: %v", err)
 	}
+}
+
+func rawSetImage(t *testing.T, img clipboardImage) {
+	t.Helper()
+	if err := openClipboard(); err != nil {
+		t.Fatalf("open clipboard: %v", err)
+	}
+	defer closeClipboard()
+	if err := setClipboardImageLocked(img); err != nil {
+		t.Fatalf("set image: %v", err)
+	}
+}
+
+// makeTestPNG encodes a solid-color w x h PNG for clipboard tests.
+func makeTestPNG(t *testing.T, w, h int, r, g, b, a uint8) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			i := img.PixOffset(x, y)
+			// 每个像素使用不同亮度，便于检查像素排布。
+			img.Pix[i+0] = uint8((int(r) + x*17) & 0xff)
+			img.Pix[i+1] = uint8((int(g) + y*29) & 0xff)
+			img.Pix[i+2] = b
+			img.Pix[i+3] = a
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	return buf.Bytes()
 }
 
 func rawSetFiles(t *testing.T, paths []string) {
@@ -565,5 +602,82 @@ func TestClipboardFilesRoundTrip(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("watcher did not report external file-list change")
+	}
+}
+
+func TestClipboardImageRoundTrip(t *testing.T) {
+	orig := rawClipboardSnapshot(t)
+	defer restoreClipboard(orig)
+
+	changes := make(chan clipboardContent, 8)
+	w := StartClipboardWatcher(func(c clipboardContent) { changes <- c })
+	defer w.Stop()
+
+	pngData := makeTestPNG(t, 3, 2, 200, 30, 40, 255)
+	if err := w.SetImage(clipboardImage{Format: "png", Data: pngData}); err != nil {
+		t.Fatalf("SetImage: %v", err)
+	}
+	got := rawClipboardSnapshot(t)
+	if got.Image == nil || got.Image.Format != "png" || !bytes.Equal(got.Image.Data, pngData) {
+		t.Fatalf("clipboard image = %+v", got.Image)
+	}
+	select {
+	case c := <-changes:
+		t.Fatalf("own SetImage must not trigger onChange, got %+v", c)
+	case <-time.After(450 * time.Millisecond):
+	}
+
+	// Simulate Snipaste/browser copying an image as registered PNG format.
+	png2 := makeTestPNG(t, 5, 4, 10, 180, 60, 255)
+	rawSetImage(t, clipboardImage{Format: "png", Data: png2})
+	select {
+	case c := <-changes:
+		if c.Image == nil || c.Image.Format != "png" || !bytes.Equal(c.Image.Data, png2) {
+			t.Fatalf("onChange image = %+v", c.Image)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not report external image change")
+	}
+
+	// Applications that only put CF_DIB on the clipboard must be detected too.
+	dib, err := pngToDIB(png2)
+	if err != nil {
+		t.Fatalf("pngToDIB: %v", err)
+	}
+	rawSetImage(t, clipboardImage{Format: "dib", Data: dib})
+	select {
+	case c := <-changes:
+		if c.Image == nil || c.Image.Format != "dib" || !bytes.Equal(c.Image.Data, dib) {
+			t.Fatalf("onChange dib = %+v", c.Image)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not report external CF_DIB change")
+	}
+}
+
+func TestPNGToDIBLayout(t *testing.T) {
+	pngData := makeTestPNG(t, 2, 2, 10, 20, 30, 255)
+	dib, err := pngToDIB(pngData)
+	if err != nil {
+		t.Fatalf("pngToDIB: %v", err)
+	}
+	if len(dib) != 40+2*2*4 {
+		t.Fatalf("dib len = %d, want %d", len(dib), 40+2*2*4)
+	}
+	if binary.LittleEndian.Uint32(dib[0:]) != 40 {
+		t.Fatalf("biSize = %d", binary.LittleEndian.Uint32(dib[0:]))
+	}
+	if w := int32(binary.LittleEndian.Uint32(dib[4:])); w != 2 {
+		t.Fatalf("biWidth = %d", w)
+	}
+	if h := int32(binary.LittleEndian.Uint32(dib[8:])); h != 2 {
+		t.Fatalf("biHeight = %d", h)
+	}
+	if bpp := binary.LittleEndian.Uint16(dib[14:]); bpp != 32 {
+		t.Fatalf("biBitCount = %d", bpp)
+	}
+	// 底部行第一个像素对应原图 (0,1)：R=(10)&0xff, G=(20+29)&0xff, B=30。
+	if dib[40] != 30 || dib[41] != 20+29 || dib[42] != 10 || dib[43] != 255 {
+		t.Fatalf("bottom-left pixel BGRA = %v", dib[40:44])
 	}
 }

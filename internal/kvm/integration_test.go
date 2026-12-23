@@ -293,6 +293,42 @@ func TestServerSessionClipboardAndFiles(t *testing.T) {
 	}
 	waitFor(t, 2*time.Second, func() bool { return rec.hasTransfer("send", "done") }, "send done event")
 
+	// --- server local image copy: handed off to the client on switch ---
+	pngData := makeTestPNG(t, 4, 3, 200, 80, 40, 255)
+	rawSetImage(t, clipboardImage{Format: "png", Data: pngData})
+	_ = nc.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if typ, payload, err := conn.ReadFrame(); err == nil {
+		t.Fatalf("image copy must not be sent before a screen switch, got typ=%d payload=%d bytes", typ, len(payload))
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+
+	sess.handoffClipboardToClient()
+	_ = nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	typ, payload, err = conn.ReadFrame()
+	if err != nil || typ != MsgClipboardImage {
+		t.Fatalf("expected clipboard image after switch, got typ=%d err=%v", typ, err)
+	}
+	gotImg, imgCopiedAt, derr := decodeClipboardImage(payload)
+	if derr != nil {
+		t.Fatalf("decode clipboard image: %v", derr)
+	}
+	if gotImg.Format != "png" || !bytes.Equal(gotImg.Data, pngData) {
+		t.Fatalf("clipboard image mismatch: format=%q len=%d/%d", gotImg.Format, len(gotImg.Data), len(pngData))
+	}
+	if imgCopiedAt.IsZero() {
+		t.Fatal("clipboard image handoff must carry the source copy time")
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("send", "image") }, "send image event")
+
+	// 相同图片再次切屏应被内容指纹去重跳过。
+	sess.handoffClipboardToClient()
+	_ = nc.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if typ, payload, err := conn.ReadFrame(); err == nil {
+		t.Fatalf("identical image handoff must be skipped, got typ=%d payload=%d bytes", typ, len(payload))
+	}
+	_ = nc.SetReadDeadline(time.Time{})
+
 	// --- client copies files: server only holds them pending until paste ---
 	mustWriteJSON(t, conn, MsgFilesOffer, FilesOffer{ID: 9, Files: []FileMeta{{RelPath: "c.txt", Size: 5}}, TotalBytes: 5})
 	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("recv", "files") }, "recv clipboard files event")
@@ -617,6 +653,20 @@ func TestClientSessionInputClipboardAndFiles(t *testing.T) {
 	}
 	_ = sc.nc.SetReadDeadline(time.Time{})
 
+	// --- server -> client clipboard image ---
+	serverPNG := makeTestPNG(t, 3, 2, 15, 120, 220, 255)
+	imgPayload, err := encodeClipboardImage(clipboardImage{Format: "png", Data: serverPNG}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.WriteFrame(MsgClipboardImage, imgPayload); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("recv", "image") }, "recv clipboard image event")
+	if snap := rawClipboardSnapshot(t); snap.Image == nil || snap.Image.Format != "png" || !bytes.Equal(snap.Image.Data, serverPNG) {
+		t.Fatalf("client clipboard image = %+v", snap.Image)
+	}
+
 	// --- client local text copy stays local until the server returns ---
 	localText := "被控端本机复制的文字"
 	rawSetText(t, localText)
@@ -652,6 +702,29 @@ func TestClientSessionInputClipboardAndFiles(t *testing.T) {
 		t.Fatalf("identical clipboard handoff must be skipped, got typ=%d payload=%q", typ, payload)
 	}
 	_ = sc.nc.SetReadDeadline(time.Time{})
+
+	// --- client local image copy: sent to the server on request ---
+	clientPNG := makeTestPNG(t, 2, 3, 240, 200, 10, 255)
+	rawSetImage(t, clipboardImage{Format: "png", Data: clientPNG})
+	_ = sc.nc.SetReadDeadline(time.Now().Add(700 * time.Millisecond))
+	if typ, payload, err := sc.ReadFrame(); err == nil {
+		t.Fatalf("image copy must not be sent before a screen switch, got typ=%d payload=%d bytes", typ, len(payload))
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+	if err := sc.WriteFrame(MsgClipboardRequest, nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = sc.nc.SetReadDeadline(time.Now().Add(3 * time.Second))
+	typ, payload, err = sc.ReadFrame()
+	if err != nil || typ != MsgClipboardImage {
+		t.Fatalf("expected client clipboard image after request, got typ=%d err=%v", typ, err)
+	}
+	gotImg, imgCopiedAt, derr := decodeClipboardImage(payload)
+	if derr != nil || gotImg.Format != "png" || !bytes.Equal(gotImg.Data, clientPNG) || imgCopiedAt.IsZero() {
+		t.Fatalf("client image handoff = format %q len %d copiedAt %v err %v", gotImg.Format, len(gotImg.Data), imgCopiedAt, derr)
+	}
+	_ = sc.nc.SetReadDeadline(time.Time{})
+	waitFor(t, 2*time.Second, func() bool { return rec.hasClip("send", "image") }, "send image event")
 
 	// --- client local file copy: announced only when the server requests it ---
 	fLocal := filepath.Join(t.TempDir(), "local.txt")

@@ -70,3 +70,19 @@ func TestClipWorkerSerializesAndCoalesces(t *testing.T) {
 		t.Fatalf("max concurrent clipboard tasks = %d, want 1", m)
 	}
 }
+
+// TestClipboardImageFingerprintIgnoresFormat ensures the same image bytes in
+// CF_DIB and CF_DIBV5 (or re-read after a PNG write) hash identically so switch
+// handoff dedupe does not resend the same picture.
+func TestClipboardImageFingerprintIgnoresFormat(t *testing.T) {
+	data := []byte{1, 2, 3, 4, 5}
+	dib := clipboardFingerprint(clipboardContent{Image: &clipboardImage{Format: "dib", Data: data}})
+	dibv5 := clipboardFingerprint(clipboardContent{Image: &clipboardImage{Format: "dibv5", Data: data}})
+	if dib == "" || dib != dibv5 {
+		t.Fatalf("image fingerprint depends on format tag: dib=%q dibv5=%q", dib, dibv5)
+	}
+	other := clipboardFingerprint(clipboardContent{Image: &clipboardImage{Format: "dib", Data: []byte{1, 2, 3, 4, 6}}})
+	if other == dib {
+		t.Fatal("different image bytes must not share a fingerprint")
+	}
+}

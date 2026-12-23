@@ -1,9 +1,9 @@
 # WindowMouseFlow
 
-用 Go + Wails3 编写的 Windows 版 DeskFlow 风格工具：**键鼠跨屏共享（KVM）+ 剪贴板文本同步 + 文件复制互传（粘贴时才传输）**。
+用 Go + Wails3 编写的 Windows 版 DeskFlow 风格工具：**键鼠跨屏共享（KVM）+ 剪贴板（文本/图片/文件）切屏同步 + 文件复制互传（粘贴时才传输）**。
 
 两台 Windows 电脑在同一局域网内，一台作为「主控端（服务端）」连接物理键鼠，另一台作为「被控端（客户端）」。
-鼠标移到主控端屏幕边缘即可跨屏控制被控端；两边复制的文本、复制的文件自动互传。
+鼠标移到主控端屏幕边缘即可跨屏控制被控端；两边复制的文本、图片、文件在切换屏幕时互传。
 
 ## 功能
 
@@ -27,11 +27,12 @@
   - 进程生命周期：程序启动时自动拉起 `WindowMouseFlowHelper` 服务（服务 SDDL 允许交互用户启停，无需提权），**退出程序时停止该服务，服务会同时结束 default / secure 两个 SYSTEM worker 子进程**，关闭后不残留 `window-mouse-flow.exe` 进程；安装包安装/卸载前会先结束正在运行的程序与助手进程
 - **剪贴板同步（切屏时交接）**
   - 两块屏幕各自保留独立剪贴板：复制内容先留在本机，不会实时覆盖另一端的剪贴板
-  - 鼠标切换屏幕时，把原屏幕当前剪贴板复制到新屏幕：文本（`CF_UNICODETEXT`）直接写入；文件/文件夹只同步清单（`FilesOffer`），在新屏幕按 `Ctrl+V` 时才拉取内容
+  - 鼠标切换屏幕时，把原屏幕当前剪贴板复制到新屏幕：文本（`CF_UNICODETEXT`）与图片（`PNG` / `CF_DIB` / `CF_DIBV5`）直接写入；文件/文件夹只同步清单（`FilesOffer`），在新屏幕按 `Ctrl+V` 时才拉取内容
+  - 图片剪贴板：优先读取注册格式 `PNG`（Snipaste、浏览器、截图工具常用），其次 `CF_DIB`、`CF_DIBV5`；接收端写入原格式，并把 PNG 解码成 32 位 `CF_DIB` 同时放入剪贴板，兼容只识别 DIB 的聊天/绘图程序；单张图片随切屏整帧传输，协议帧上限 64 MiB（可容纳 4K 未压缩 DIB）
   - 服务端记录本地剪贴板的复制时间（`GetClipboardSequenceNumber` 轮询观测时间）与内容指纹；被控端回传时也携带原复制时间；界面剪贴板记录显示「复制于 HH:MM:SS」
   - 去重：如果目标屏幕已经持有相同内容（内容指纹一致），切屏时跳过同步并记录日志；鼠标来回快速切换不会重复复制同一份剪贴板
   - 串行执行：切屏触发的剪贴板交接由每会话一个 `clipWorker` 顺序执行，同一时间只做一次剪贴板检测/复制（底层 Win32 剪贴板读写另由 `ClipboardWatcher` 互斥锁保护）；如果当前操作尚未结束又发生切屏，会等待它完成后按最新切屏方向从旧屏幕同步到当前屏幕——无限次来回切屏也只是串行执行，中间方向自动合并，不并发、不积压过期任务
-  - 通过 `GetClipboardSequenceNumber` 轮询监视剪贴板，程序写入剪贴板时更新序号，避免回环；空白或不同步格式（如图片）不会覆盖目标屏幕剪贴板
+  - 通过 `GetClipboardSequenceNumber` 轮询监视剪贴板，程序写入剪贴板时更新序号，避免回环；空白或不支持的剪贴板格式（仅支持 PNG / CF_DIB / CF_DIBV5 图片）不会覆盖目标屏幕剪贴板
 - **本地配置数据库（bbolt，参考 go-voice-master）**
   - 使用纯 Go 的 bbolt 内嵌库把配置保存到 `%APPDATA%\WindowMouseFlow\lconf\conf.mdb`（目录/文件名/结构与 go-voice-master 的 `lconf/conf.mdb` 一致：bucket = group，记录名 = key + `.mcnf`，value = JSON，事务原子落盘）
   - 记录内容：本机名称、监听端口、被控端屏幕位置、服务端地址、开机自启动、启动后自动连接、上次成功使用的模式
@@ -87,7 +88,7 @@ kvmservice.go                   Wails 绑定服务：StartServer / StopServer / 
 internal/kvm/
   protocol.go                   帧协议（类型 + 长度 + 载荷）、消息编解码
   types.go                      Status / 事件 / 配置 / 工具函数
-  clipboard_windows.go          Win32 剪贴板读写（文本、CF_HDROP）、轮询监视与复制时间记录
+  clipboard_windows.go          Win32 剪贴板读写（文本、CF_HDROP、PNG/CF_DIB/CF_DIBV5 图片）、轮询监视与复制时间记录
   clipboard_sync.go             切屏剪贴板交接、内容指纹/复制时间去重、ClipboardRequest 处理
   input_windows.go              低级键鼠钩子、SendInput 注入、光标与屏幕信息
   explorer_windows.go           通过 Shell.Application COM 获取资源管理器窗口当前文件夹
@@ -104,7 +105,7 @@ build/windows/nsis/project.nsi  NSIS 安装包脚本（含安装写入/卸载清
 
 ## 协议概要
 
-TCP 端口默认 `24800`，协议版本 `2`（1.2.x 与 1.3.x 不互通，两端需同时升级）。每帧格式：`[type:1][length:4 大端][payload]`。
+TCP 端口默认 `24800`，协议版本 `3`（1.2.x 的 v1、1.3.x 的 v2 与本版 v3 不互通，两端需同时升级）。每帧格式：`[type:1][length:4 大端][payload]`。
 
 | 类型 | 说明 |
 | --- | --- |
@@ -116,6 +117,7 @@ TCP 端口默认 `24800`，协议版本 `2`（1.2.x 与 1.3.x 不互通，两端
 | `ClipboardText` | 剪贴板文本 JSON `{text, copiedAt}`（`copiedAt` 为源端复制时间，Unix 毫秒） |
 | `ClipboardClear` | 剪贴板变为空 / 不同步的格式 |
 | `ClipboardRequest` | 服务端 → 被控端：鼠标离开被控端屏幕，请求回传被控端当前剪贴板 |
+| `ClipboardImage` | 剪贴板图片：`[format:1][copiedAt:int64 LE 毫秒][图片数据]`，format：1=CF_DIB、2=CF_DIBV5、3=PNG |
 | `FilesOffer` | 文件清单（仅元数据：相对路径 + 大小 + 可选 `copiedAt`），切屏同步时发送 |
 | `FilePull` | 粘贴时发送：请求对端发送指定批次的内容 |
 | `FileStart` / `FileData` / `FileEnd` / `FilesDone` | 拉取响应：文件分块流 |
@@ -124,11 +126,11 @@ TCP 端口默认 `24800`，协议版本 `2`（1.2.x 与 1.3.x 不互通，两端
 ## 开发与测试
 
 ```bash
-go test ./... -count=1              # 配置数据库 / 服务配置 / kvm 全部测试（kvm 测试会短暂改写并恢复系统剪贴板）
+go test . ./internal/... -count=1   # 配置数据库 / 服务配置 / kvm 全部测试（kvm 测试会短暂改写并恢复系统剪贴板）
 wails3 dev                          # 开发模式
 wails3 build                        # 生产构建 -> bin/window-mouse-flow.exe
 wails3 package                      # 构建并生成 NSIS 安装包 -> bin/window-mouse-flow-amd64-installer.exe
-wails3 generate bindings -ts -i ./...   # 修改公开服务方法后重新生成前端绑定
+wails3 generate bindings -clean=true -ts -i ./...   # 修改公开服务方法/事件字段后重新生成前端绑定
 ```
 
 会话级测试通过替换钩子、输入注入与资源管理器文件夹查询函数桩，不会在测试期间安装真实键盘鼠标钩子或注入输入。
@@ -148,7 +150,7 @@ KVM_LIVE_EXPLORER_TEST=1 go test ./internal/kvm/ -run TestLive -v -count=1
 
 - 仅支持 Windows（`*_windows.go`），且假设 64 位进程（`INPUT` 结构布局在 `init` 中校验）
 - 仅支持一个被控端，且按主显示器 / 虚拟桌面左右边缘切换，不支持上下边缘与多被控端拓扑
-- 仅同步文本与文件剪贴板，不同步图片（`CF_BITMAP` / `CF_DIB`）
+- 图片剪贴板支持 PNG（注册格式）/ `CF_DIB` / `CF_DIBV5`；仅提供 `CF_BITMAP`（HBITMAP）的旧程序暂不同步
 - 文件粘贴需在接收端按 `Ctrl+V` 触发；资源管理器右键菜单粘贴与拖放不支持
 - 粘贴到「此电脑 / 快速访问 / 回收站」等非文件系统路径的资源管理器窗口时无法解析目标文件夹，会退回「临时目录 + 剪贴板 + 重放 Ctrl+V」方式
 - 相对鼠标移动依赖主控端每帧回中（warp anchor）的方式累积位移，在高 DPI 缩放不一致的两台机器间按比例映射

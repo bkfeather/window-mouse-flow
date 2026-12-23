@@ -4,8 +4,11 @@ package kvm
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -55,6 +58,15 @@ func clipboardFingerprint(c clipboardContent) string {
 	if c.Text != "" {
 		sum := sha256.Sum256([]byte(c.Text))
 		return "t:" + hex.EncodeToString(sum[:])
+	}
+	if c.Image != nil && len(c.Image.Data) > 0 {
+		// 指纹只按图片字节计算：CF_DIB 与 CF_DIBV5 可能携带相同字节，PNG 在
+		// 接收端也会同时写入 PNG 与解码后的 CF_DIB，忽略格式标签可避免切屏
+		// 时把同一张图片误判为新内容而重复同步。
+		h := sha256.New()
+		h.Write([]byte("image\x00"))
+		h.Write(c.Image.Data)
+		return "i:" + hex.EncodeToString(h.Sum(nil))
 	}
 	return ""
 }
@@ -272,13 +284,94 @@ func decodeClipboardText(payload []byte) (string, time.Time) {
 	return string(payload), time.Time{}
 }
 
+const (
+	clipImageFormatDIB      byte = 1
+	clipImageFormatDIBV5    byte = 2
+	clipImageFormatPNG      byte = 3
+	clipboardImageHeaderLen      = 9 // [format:1][copiedAt:int64 LE millis]
+)
+
+func clipboardImageFormatCode(format string) (byte, bool) {
+	switch format {
+	case "dib":
+		return clipImageFormatDIB, true
+	case "dibv5":
+		return clipImageFormatDIBV5, true
+	case "png":
+		return clipImageFormatPNG, true
+	}
+	return 0, false
+}
+
+func clipboardImageFormatName(code byte) (string, bool) {
+	switch code {
+	case clipImageFormatDIB:
+		return "dib", true
+	case clipImageFormatDIBV5:
+		return "dibv5", true
+	case clipImageFormatPNG:
+		return "png", true
+	}
+	return "", false
+}
+
+func encodeClipboardImage(img clipboardImage, copiedAt time.Time) ([]byte, error) {
+	code, ok := clipboardImageFormatCode(img.Format)
+	if !ok {
+		return nil, fmt.Errorf("不支持的图片剪贴板格式: %s", img.Format)
+	}
+	if len(img.Data) == 0 {
+		return nil, errors.New("图片数据为空")
+	}
+	if len(img.Data)+clipboardImageHeaderLen > MaxFrameSize {
+		return nil, fmt.Errorf("图片过大 (%d 字节)，超过单帧上限", len(img.Data))
+	}
+	buf := make([]byte, clipboardImageHeaderLen+len(img.Data))
+	buf[0] = code
+	binary.LittleEndian.PutUint64(buf[1:clipboardImageHeaderLen], uint64(copiedAt.UnixMilli()))
+	copy(buf[clipboardImageHeaderLen:], img.Data)
+	return buf, nil
+}
+
+func decodeClipboardImage(payload []byte) (clipboardImage, time.Time, error) {
+	if len(payload) < clipboardImageHeaderLen {
+		return clipboardImage{}, time.Time{}, errors.New("图片帧过短")
+	}
+	format, ok := clipboardImageFormatName(payload[0])
+	if !ok {
+		return clipboardImage{}, time.Time{}, fmt.Errorf("未知的图片格式码: %d", payload[0])
+	}
+	ms := int64(binary.LittleEndian.Uint64(payload[1:clipboardImageHeaderLen]))
+	data := payload[clipboardImageHeaderLen:]
+	if len(data) == 0 {
+		return clipboardImage{}, time.Time{}, errors.New("图片数据为空")
+	}
+	return clipboardImage{Format: format, Data: data}, timeFromMillis(ms), nil
+}
+
 // pushClipboard copies one clipboard snapshot to the peer. Empty or
-// unsupported content (for example an image) is not propagated, so switching
-// screens never wipes the destination clipboard.
+// unsupported content is not propagated, so switching screens never wipes the
+// destination clipboard.
 func pushClipboard(conn *Conn, hub *fileHub, cb Callbacks, c clipboardContent, copiedAt time.Time) bool {
 	if len(c.Files) > 0 {
 		cb.clipboard(clipboardSummaryAt("send", c, copiedAt))
 		hub.Announce(c.Files, copiedAt)
+		return true
+	}
+	if c.Image != nil && len(c.Image.Data) > 0 {
+		if copiedAt.IsZero() {
+			copiedAt = time.Now()
+		}
+		payload, err := encodeClipboardImage(*c.Image, copiedAt)
+		if err != nil {
+			cb.log("warn", "发送剪贴板图片失败: %v", err)
+			return false
+		}
+		if err := conn.WriteFrame(MsgClipboardImage, payload); err != nil {
+			cb.log("warn", "发送剪贴板图片失败: %v", err)
+			return false
+		}
+		cb.clipboard(clipboardSummaryAt("send", c, copiedAt))
 		return true
 	}
 	if c.Text != "" {
@@ -333,6 +426,8 @@ func (s *serverSession) handoffClipboardToClient() {
 		s.clipState.setPeer(fp, ownAt)
 		if len(c.Files) > 0 {
 			s.cb().log("info", "已随切屏把本机剪贴板文件清单同步到被控端（复制于 %s，粘贴时传输内容）", formatClock(ownAt))
+		} else if c.Image != nil {
+			s.cb().log("info", "已随切屏把本机剪贴板图片同步到被控端（%s，复制于 %s）", strings.ToUpper(c.Image.Format), formatClock(ownAt))
 		} else {
 			s.cb().log("info", "已随切屏把本机剪贴板文本同步到被控端（复制于 %s）", formatClock(ownAt))
 		}
@@ -389,6 +484,8 @@ func (cs *clientSession) handoffClipboardToServer() {
 		cs.clipState.setPeer(fp, ownAt)
 		if len(c.Files) > 0 {
 			cs.cli.cb.log("info", "已随切屏把本机剪贴板文件清单同步到主控端（复制于 %s，粘贴时传输内容）", formatClock(ownAt))
+		} else if c.Image != nil {
+			cs.cli.cb.log("info", "已随切屏把本机剪贴板图片同步到主控端（%s，复制于 %s）", strings.ToUpper(c.Image.Format), formatClock(ownAt))
 		} else {
 			cs.cli.cb.log("info", "已随切屏把本机剪贴板文本同步到主控端（复制于 %s）", formatClock(ownAt))
 		}

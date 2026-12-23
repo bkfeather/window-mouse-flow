@@ -317,6 +317,24 @@ func (cs *clientSession) readLoop() {
 			}
 			cs.clipState.setOwn("", time.Now())
 			cs.clipState.setPeer("", time.Now())
+		case MsgClipboardImage:
+			img, copiedAt, derr := decodeClipboardImage(payload)
+			if derr != nil {
+				c.cb.log("warn", "解析剪贴板图片失败: %v", derr)
+				continue
+			}
+			if copiedAt.IsZero() {
+				copiedAt = time.Now()
+			}
+			cs.paste.ClearPending(true)
+			cs.hub.ClearOffers()
+			if err := cs.clip.SetImage(img); err != nil {
+				c.cb.log("warn", "写入剪贴板图片失败: %v", err)
+			}
+			fp := clipboardFingerprint(clipboardContent{Image: &img})
+			cs.clipState.setOwn(fp, copiedAt)
+			cs.clipState.setPeer(fp, copiedAt)
+			c.cb.clipboard(clipboardSummaryAt("recv", clipboardContent{Image: &img}, copiedAt))
 		case MsgClipboardRequest:
 			// The cursor is leaving the client screen: queue the clipboard
 			// handoff on the serial worker.

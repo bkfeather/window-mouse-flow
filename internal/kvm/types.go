@@ -61,9 +61,9 @@ type LogEvent struct {
 // ClipboardEvent describes a clipboard change that was sent or received.
 type ClipboardEvent struct {
 	Direction string `json:"direction"` // send | recv
-	Kind      string `json:"kind"`      // text | files
+	Kind      string `json:"kind"`      // text | files | image
 	Preview   string `json:"preview"`
-	Size      int    `json:"size"` // rune count for text, file count for files
+	Size      int    `json:"size"` // rune count for text, byte count for image, file count for files
 	Time      string `json:"time"`
 	// CopiedAt is the source-side copy time (HH:MM:SS) carried with the
 	// clipboard handoff, when known; Time is when the handoff happened.

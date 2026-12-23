@@ -3,9 +3,13 @@
 package kvm
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"image"
+	"image/draw"
+	"image/png"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,15 +42,34 @@ var (
 )
 
 const (
+	cfDIB         = 8
 	cfUnicodeText = 13
 	cfHDrop       = 15
+	cfDIBV5       = 17
 	gmemMoveable  = 0x0002
+
+	// 单张剪贴板图片允许的最大字节数（需为协议帧头留出空间）。
+	maxClipboardImageBytes = MaxFrameSize - 16
 )
 
-// clipboardContent is what we read from the Windows clipboard.
+// clipboardImage is a raw image clipboard payload. Format is one of "png",
+// "dib" (CF_DIB) or "dibv5" (CF_DIBV5).
+type clipboardImage struct {
+	Format string
+	Data   []byte
+}
+
+// clipboardContent is what we read from the Windows clipboard. At most one of
+// the fields is set.
 type clipboardContent struct {
 	Files []string
 	Text  string
+	Image *clipboardImage
+}
+
+// empty reports whether the clipboard held no content we support.
+func (c clipboardContent) empty() bool {
+	return len(c.Files) == 0 && c.Text == "" && (c.Image == nil || len(c.Image.Data) == 0)
 }
 
 // ClipboardWatcher polls the Windows clipboard (cheap sequence-number polling)
@@ -191,6 +214,24 @@ func (w *ClipboardWatcher) SetText(text string) error {
 	return nil
 }
 
+// SetImage replaces the clipboard with an image (PNG / CF_DIB / CF_DIBV5).
+// The change is not reported to onChange.
+func (w *ClipboardWatcher) SetImage(img clipboardImage) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := openClipboard(); err != nil {
+		return err
+	}
+	err := setClipboardImageLocked(img)
+	closeClipboard()
+	if err != nil {
+		return err
+	}
+	w.lastSeq = clipboardSeq()
+	w.lastChange = time.Now()
+	return nil
+}
+
 // SetFiles replaces the clipboard with a file list (CF_HDROP) so the user can
 // paste the files in Explorer. The change is not reported to onChange.
 func (w *ClipboardWatcher) SetFiles(paths []string) error {
@@ -210,7 +251,8 @@ func (w *ClipboardWatcher) SetFiles(paths []string) error {
 }
 
 // readClipboardLocked reads clipboard content. The clipboard must be open.
-// File lists take precedence over text.
+// Priority: file list (CF_HDROP) > non-empty text (CF_UNICODETEXT) > image
+// (registered "PNG" > CF_DIB > CF_DIBV5).
 func readClipboardLocked() (clipboardContent, error) {
 	if ok, _, _ := procIsClipboardFormatAvailable.Call(cfHDrop); ok != 0 {
 		if h, _, _ := procGetClipboardData.Call(cfHDrop); h != 0 {
@@ -226,12 +268,97 @@ func readClipboardLocked() (clipboardContent, error) {
 				size, _, _ := procGlobalSize.Call(h)
 				if size > 0 {
 					raw := unsafe.Slice((*byte)(unsafe.Pointer(p)), int(size))
-					return clipboardContent{Text: decodeUTF16(raw)}, nil
+					if text := decodeUTF16(raw); text != "" {
+						return clipboardContent{Text: text}, nil
+					}
 				}
 			}
 		}
 	}
+	if img, ok := readClipboardImageLocked(); ok {
+		return clipboardContent{Image: img}, nil
+	}
 	return clipboardContent{}, nil
+}
+
+var (
+	pngFormatOnce sync.Once
+	pngFormat     uintptr
+)
+
+// pngClipboardFormat returns the registered "PNG" clipboard format id used by
+// Snipaste, browsers and other screenshot / image tools.
+func pngClipboardFormat() uintptr {
+	pngFormatOnce.Do(func() {
+		name, _ := syscall.UTF16PtrFromString("PNG")
+		r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(name)))
+		pngFormat = r
+	})
+	return pngFormat
+}
+
+func isPNGData(b []byte) bool {
+	return len(b) > 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 &&
+		b[4] == 0x0D && b[5] == 0x0A && b[6] == 0x1A && b[7] == 0x0A
+}
+
+func isValidDIBData(b []byte) bool {
+	if len(b) < 40 {
+		return false
+	}
+	sz := binary.LittleEndian.Uint32(b[0:4])
+	if sz < 40 || int(sz) > len(b) {
+		return false
+	}
+	w := int32(binary.LittleEndian.Uint32(b[4:8]))
+	h := int32(binary.LittleEndian.Uint32(b[8:12]))
+	return w > 0 && h != 0
+}
+
+// clipboardFormatBytesLocked copies the raw bytes of one clipboard format
+// stored in an HGLOBAL.
+func clipboardFormatBytesLocked(format uintptr) ([]byte, bool) {
+	h, _, _ := procGetClipboardData.Call(format)
+	if h == 0 {
+		return nil, false
+	}
+	p, _, _ := procGlobalLock.Call(h)
+	if p == 0 {
+		return nil, false
+	}
+	defer procGlobalUnlock.Call(h)
+	size, _, _ := procGlobalSize.Call(h)
+	if size == 0 || size > uintptr(maxClipboardImageBytes) {
+		return nil, false
+	}
+	out := make([]byte, int(size))
+	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(p)), int(size)))
+	return out, true
+}
+
+func readClipboardImageLocked() (*clipboardImage, bool) {
+	if ok, _, _ := procIsClipboardFormatAvailable.Call(cfHDrop); ok != 0 {
+		// File lists win over image formats (Explorer also offers thumbnails).
+		return nil, false
+	}
+	if f := pngClipboardFormat(); f != 0 {
+		if ok, _, _ := procIsClipboardFormatAvailable.Call(f); ok != 0 {
+			if data, ok := clipboardFormatBytesLocked(f); ok && isPNGData(data) {
+				return &clipboardImage{Format: "png", Data: data}, true
+			}
+		}
+	}
+	if ok, _, _ := procIsClipboardFormatAvailable.Call(cfDIB); ok != 0 {
+		if data, ok := clipboardFormatBytesLocked(cfDIB); ok && isValidDIBData(data) {
+			return &clipboardImage{Format: "dib", Data: data}, true
+		}
+	}
+	if ok, _, _ := procIsClipboardFormatAvailable.Call(cfDIBV5); ok != 0 {
+		if data, ok := clipboardFormatBytesLocked(cfDIBV5); ok && isValidDIBData(data) {
+			return &clipboardImage{Format: "dibv5", Data: data}, true
+		}
+	}
+	return nil, false
 }
 
 func readHDrop(h uintptr) []string {
@@ -365,12 +492,111 @@ func setClipboardFilesLocked(paths []string) error {
 	return nil
 }
 
+// setClipboardBytesLocked places raw bytes into one clipboard format. The
+// clipboard must already be empty and open.
+func setClipboardBytesLocked(format uintptr, data []byte) error {
+	h, err := globalAllocBytes(data)
+	if err != nil {
+		return err
+	}
+	r, _, _ := procSetClipboardData.Call(format, h)
+	if r == 0 {
+		procGlobalFree.Call(h)
+		return errors.New("SetClipboardData failed")
+	}
+	return nil
+}
+
+// pngToDIB decodes a PNG into a 32-bit bottom-up CF_DIB (BITMAPINFOHEADER +
+// BGRA pixels) so that applications which only understand CF_DIB can paste the
+// received image.
+func pngToDIB(pngData []byte) ([]byte, error) {
+	src, err := png.Decode(bytes.NewReader(pngData))
+	if err != nil {
+		return nil, err
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 || w > 20000 || h > 20000 {
+		return nil, errors.New("image dimensions out of range")
+	}
+	size := int64(w) * int64(h) * 4
+	if size <= 0 || size > maxClipboardImageBytes {
+		return nil, errors.New("image too large")
+	}
+	nrgba := image.NewNRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(nrgba, nrgba.Bounds(), src, b.Min, draw.Src)
+
+	out := make([]byte, 40+int(size))
+	binary.LittleEndian.PutUint32(out[0:], 40)
+	binary.LittleEndian.PutUint32(out[4:], uint32(int32(w)))
+	binary.LittleEndian.PutUint32(out[8:], uint32(int32(h)))
+	binary.LittleEndian.PutUint16(out[12:], 1)
+	binary.LittleEndian.PutUint16(out[14:], 32)
+	binary.LittleEndian.PutUint32(out[16:], 0) // BI_RGB
+	binary.LittleEndian.PutUint32(out[20:], uint32(size))
+	for y := 0; y < h; y++ {
+		srcRow := nrgba.Pix[(h-1-y)*nrgba.Stride:]
+		dstRow := out[40+y*w*4:]
+		for x := 0; x < w; x++ {
+			dstRow[x*4+0] = srcRow[x*4+2]
+			dstRow[x*4+1] = srcRow[x*4+1]
+			dstRow[x*4+2] = srcRow[x*4+0]
+			dstRow[x*4+3] = srcRow[x*4+3]
+		}
+	}
+	return out, nil
+}
+
+// setClipboardImageLocked replaces the clipboard with an image. The clipboard
+// must be open.
+func setClipboardImageLocked(img clipboardImage) error {
+	if len(img.Data) == 0 {
+		return errors.New("empty image")
+	}
+	switch img.Format {
+	case "png":
+		procEmptyClipboard.Call()
+		wrote := false
+		if f := pngClipboardFormat(); f != 0 {
+			if err := setClipboardBytesLocked(f, img.Data); err == nil {
+				wrote = true
+			}
+		}
+		if dib, err := pngToDIB(img.Data); err == nil && len(dib) > 0 {
+			if err := setClipboardBytesLocked(cfDIB, dib); err == nil {
+				wrote = true
+			}
+		}
+		if !wrote {
+			return errors.New("SetClipboardData(PNG/CF_DIB) failed")
+		}
+		return nil
+	case "dib":
+		procEmptyClipboard.Call()
+		return setClipboardBytesLocked(cfDIB, img.Data)
+	case "dibv5":
+		procEmptyClipboard.Call()
+		if err := setClipboardBytesLocked(cfDIBV5, img.Data); err != nil {
+			return err
+		}
+		// 同时尽量提供 CF_DIB，兼容只请求 CF_DIB 的程序（V5 头以 BITMAPINFOHEADER 开头）。
+		_ = setClipboardBytesLocked(cfDIB, img.Data)
+		return nil
+	default:
+		return fmt.Errorf("unsupported image format %q", img.Format)
+	}
+}
+
 func (c clipboardContent) preview() string {
 	if len(c.Files) > 0 {
 		if len(c.Files) == 1 {
 			return c.Files[0]
 		}
 		return fmt.Sprintf("%s 等 %d 项", baseName(c.Files[0]), len(c.Files))
+	}
+	if c.Image != nil && len(c.Image.Data) > 0 {
+		return fmt.Sprintf("图片 %s · %s", strings.ToUpper(c.Image.Format), humanBytes(int64(len(c.Image.Data))))
 	}
 	r := []rune(strings.TrimSpace(c.Text))
 	if len(r) > 80 {
